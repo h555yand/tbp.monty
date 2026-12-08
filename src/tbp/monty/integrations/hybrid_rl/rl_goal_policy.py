@@ -76,6 +76,8 @@ class RLGoalPolicy(MotorPolicy):
         self._last_observe_normal: Optional[np.ndarray] = None
         self._last_observe_k1: Optional[float] = None
         self._stuck_counter: int = 0
+        self._mujoco_data_path = rl_config.get("mujoco_data_path", "")
+        self._last_loaded_object = ""
 
         # Logging
         self._log_dir = log_dir / "monty_integration_logs"
@@ -274,8 +276,13 @@ class RLGoalPolicy(MotorPolicy):
         if self._experiment_ref is not None:
             try:
                 obj_name = self._get_object_name_from_experiment()
-                if obj_name:
-                    self._current_object_name = obj_name
+                if obj_name and obj_name != self._last_loaded_object:
+                    self._last_loaded_object = obj_name
+                    self._bridge._adapter.update_object(
+                        mujoco_object_name=obj_name,
+                        mesh_name=obj_name,
+                    )
+                    logger.info("Updated mesh for %s", obj_name)
             except Exception:
                 pass
 

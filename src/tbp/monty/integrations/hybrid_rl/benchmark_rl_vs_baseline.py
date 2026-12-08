@@ -114,6 +114,9 @@ RL_CONFIG_BASE = {
     "save_every_n_episodes": 10,
     "adapt_q_dir": ADAPT_Q_DIR,
     "adapt_sac_dir": ADAPT_SAC_DIR,
+    "mujoco_data_path": os.path.expanduser(
+        "~/Downloads/tbp/data/mujoco/objects/ycb"
+    ),
 }
 
 MODES = {
