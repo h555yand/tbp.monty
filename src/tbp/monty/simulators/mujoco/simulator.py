@@ -12,6 +12,7 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, Sequence
+import locale
 
 from mujoco import (
     MjData,
@@ -217,6 +218,7 @@ class MuJoCoSimulator(SimulatedObjectEnvironment):
 
     def _recompile(self) -> None:
         """Recompile the MuJoCo model while retaining any state data."""
+        locale.setlocale(locale.LC_NUMERIC, "C")
         self.model, self.data = self.spec.recompile(self.model, self.data)
         # The renderers have to be recreated when the model is updated.
         self._close_renderers()
@@ -329,10 +331,20 @@ class MuJoCoSimulator(SimulatedObjectEnvironment):
                 max_width = max(max_width, sensor_cfg.resolution.width)
         return Resolution2D(height=max_height, width=max_width)
 
-    def remove_all_objects(self) -> None:
+    def remove_all_objects_old(self) -> None:
         self.spec = MjSpec()
         self._initialize_new_spec()
         self._recompile()
+        self.id_to_semantic_id = self._default_id_mapping()
+        self._object_count = 0
+        self._loaded_custom_types = {}
+
+    def remove_all_objects(self) -> None:
+        self.spec = MjSpec()
+        self._initialize_new_spec()
+        locale.setlocale(locale.LC_NUMERIC, "C")
+        self.model = self.spec.compile()
+        self.data = MjData(self.model)
         self.id_to_semantic_id = self._default_id_mapping()
         self._object_count = 0
         self._loaded_custom_types = {}

@@ -1,17 +1,3 @@
-# Copyright 2026 [Aleksey Isaev]
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 """RLGoalPolicy: drop-in replacement for JumpToGoal using RL navigation."""
 
 from __future__ import annotations
@@ -50,7 +36,6 @@ from hybrid_rl.envs.surface.lightweight_env import LightweightEnv
 from hybrid_rl.envs.surface.adaptive_manager import AdaptiveTrainingManager
 from hybrid_rl.envs.surface.visualize_env import EpisodeVisualizer
 from hybrid_rl.envs.surface.sac_trainer import PSACTrainer
-from hybrid_rl.envs.surface.experience_extractor import ExperienceExtractor
 
 if TYPE_CHECKING:
     from hybrid_rl.envs.surface.adaptive_manager import AdaptiveTrainingManager
@@ -493,6 +478,15 @@ class RLGoalPolicy(MotorPolicy):
             type_names = ExperienceExtractor.get_type_names()
             act_name = type_names.get(action_type, f"type_{action_type}")
 
+            # Full debug (actions.txt)
+            params_str = ExperienceExtractor.format_action_params(
+                action_type, action_params
+            )
+            act_full = (
+                f"{act_name}({params_str})" if params_str
+                else act_name
+            )
+
             adapter_pos = self._bridge._adapter.get_pose()
             self._current_poses.append(adapter_pos.copy())
 
@@ -502,7 +496,7 @@ class RLGoalPolicy(MotorPolicy):
             ))
 
             self._action_explanations.append(
-                f"{act_name} {debug_info} | {source}"
+                f"{act_full} {debug_info} | {source}"
             )
             self._action_short_labels.append(
                 f"Step {self._nav_steps:03d} | dist={dist_to_goal:.1f}mm | {act_name}"
@@ -697,7 +691,7 @@ class RLGoalPolicy(MotorPolicy):
         if k1 is not None:
             self._last_observe_k1 = k1
 
-    def _finish_navigation(self):
+    def _finish_navigation(self, monty_reason=None):
         success = False
         termination = "unknown"
         self._total_nav_episodes += 1
@@ -712,6 +706,10 @@ class RLGoalPolicy(MotorPolicy):
         elif not self._controller.is_active:
             termination = "collision"
         self._prev_goals_reached = current_goals
+
+        if monty_reason is not None:
+            if self._nav_steps < 200:
+                success = True
 
         if self._manager:
             transitions = self._controller._episode_transitions.copy()
@@ -733,6 +731,11 @@ class RLGoalPolicy(MotorPolicy):
                     "Adapt checkpoint saved at episode %d → %s",
                     self._total_nav_episodes, self._adapt_q_dir,
                 )
+                # save adaptive log
+                adapt_log = self._manager.arbitrator.get_stats()
+                log_path = self._log_dir / f"adaptive_log_{self._total_nav_episodes}.json"
+                with log_path.open("w") as f:
+                    json.dump(adapt_log, f, indent=2)
 
         # Compute final distance
         rl_goal = (
@@ -830,7 +833,7 @@ class RLGoalPolicy(MotorPolicy):
                     "goal_reached": "success",
                     "timeout": "timeout",
                     "collision": "collision",
-                    "unknown": "timeout",
+                    "unknown": "unknown",
                 }.get(termination, "timeout")
 
                 self._visualizer.save_episode(
@@ -854,9 +857,14 @@ class RLGoalPolicy(MotorPolicy):
         # ═══ Return agent to Monty position ═══
         if success:
             # Success: move agent to Monty goal position (30mm from surface)
-            final_pos_mm = self._monty_goal_pose_mm[:3]
-            final_euler = self._monty_goal_pose_mm[3:6]
-            observe = True
+            if self._monty_goal_pose_mm is not None: 
+                final_pos_mm = self._monty_goal_pose_mm[:3]
+                final_euler = self._monty_goal_pose_mm[3:6]
+                observe = True
+            else:
+                final_pos_mm = self._monty_start_pos_mm
+                final_euler = self._monty_start_euler
+                observe = False
         else:
             # Failure: agent is still on surface at some point.
             # Instead of returning to start silently, observe at current

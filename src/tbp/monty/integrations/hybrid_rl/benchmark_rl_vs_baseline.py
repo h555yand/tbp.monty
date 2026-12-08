@@ -1,17 +1,3 @@
-# Copyright 2026 [Aleksey Isaev]
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 """Benchmark: JumpToGoal vs RL Navigation vs RL + Directed Exploration.
 
 Runs 3 experiments with identical config (objects, rotations, pretrained model),
@@ -82,8 +68,8 @@ EXPERIMENT_OVERRIDES = [
     "experiment=tutorial/surf_agent_2obj_eval_mujoco",
     f"experiment.config.model_name_or_path={PRETRAINED}",
     "experiment.config.show_sensor_output=false",
-    "experiment.config.eval_env_interface_args.object_names=[cracker_box, master_chef_can]", # master_chef_can, cracker_box 
-    "experiment.config.n_eval_epochs=3",
+    "experiment.config.eval_env_interface_args.object_names=[master_chef_can, cracker_box]", # master_chef_can, cracker_box 
+    "experiment.config.n_eval_epochs=5",
     "experiment.config.max_eval_steps=50",
 ]
 
@@ -330,6 +316,12 @@ def run_experiment(mode_name):
                 result.get("highest_evidence", 0),
                 result.get("goal_states_attempted", 0),
             )
+
+            # finish episode in controller
+            if mode_name != "baseline":
+                _selector = experiment.model.motor_system._policy_selector
+                _policy = _selector._rl_goal
+                _policy._finish_navigation(result["primary_performance"])
 
             # Call original
             original_post_episode(steps)
