@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import trimesh
 from scipy.spatial.transform import Rotation as Rot
+import os
 
 import mujoco
 from mujoco import mj_forward
