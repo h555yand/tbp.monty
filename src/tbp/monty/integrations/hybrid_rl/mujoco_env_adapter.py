@@ -984,6 +984,13 @@ class MuJoCoEnvAdapter:
         goal_normal = self._goal_normal_mj
         path_blocked = False
         same_side = True
+        if self._current_goal is not None:
+            snapper = self._ensure_snapper() if self._has_cad else None
+            if snapper is not None:
+                agent_pos = self._get_pos_mj_mm()
+                same_side = snapper.is_reachable_by_surface(
+                    agent_pos, self._current_goal[:3]
+                )
 
         if self._current_goal is not None:
             goal_pos = self._current_goal[:3]
@@ -1180,7 +1187,12 @@ class MuJoCoEnvAdapter:
         return mesh
 
     def _do_move_tangentially(self, direction_degrees, step_mm):
-        """Tangential move via snapper (MJ mesh) + MJ re-orient."""
+        """Tangential move via snapper (MJ mesh) + MJ snap.
+        
+        1. Snapper navigates on extracted MJ mesh (edge traversal, hollow)
+        2. MJ _snap_to_surface finalizes position + orientation
+        3. If MJ snap fails — rollback + MJ fallback
+        """
         snapper = self._ensure_snapper() if self._has_cad else None
 
         if snapper is None:
@@ -1208,35 +1220,66 @@ class MuJoCoEnvAdapter:
         )
 
         new_pose = res["pose"]
+        edge_traversed = bool(res.get("edge_traversed", False))
+        snap_core = str(res.get("snap_debug", ""))
+
+        # ═══ Place agent at snapper position ═══
         self._set_pose_mj_mm(
             new_pose[:3], self._normalize_euler(new_pose[3:6])
         )
 
-        # ═══ Post: re-orient by MJ render ═══
-        # Snapper normal may differ slightly from MJ render normal.
-        # Re-orient ensures depth/normal consistency for policy.
-        rendered = self._render_and_extract()
-        if rendered["point_normal"] is not None:
-            mj_n = np.array(rendered["point_normal"], dtype=float)
-            mj_n /= (np.linalg.norm(mj_n) + 1e-12)
-            euler_corrected = self._look_at_direction(-mj_n)
-            self._set_pose_mj_mm(
-                new_pose[:3], self._normalize_euler(euler_corrected)
+        # ═══ Post: MJ snap for physical precision ═══
+        # Snapper uses trimesh face_normals, MuJoCo uses interpolated
+        # vertex normals. On curved surfaces (mug, cylinder) the
+        # difference can be large enough that agent "looks" away
+        # from MJ surface → depth=100. Full MJ snap fixes this.
+        snapper_rot = Rot.from_euler(
+            "xyz", new_pose[3:6], degrees=True
+        )
+        snapper_normal = -snapper_rot.apply([0, 0, -1])
+        snapper_normal /= (np.linalg.norm(snapper_normal) + 1e-12)
+
+        snap_ok = self._snap_to_surface(
+            prev_normal=snapper_normal.tolist()
+        )
+
+        # Verify snap quality — must be on surface
+        if snap_ok:
+            post_check = self._render_and_extract()
+            if post_check["depth_mm"] > ON_OBJECT_DEPTH_MM:
+                snap_ok = False  # snap found wrong surface
+
+        if not snap_ok:
+            # MJ snap failed or found wrong surface.
+            # Rollback and use MJ-only fallback.
+            self._set_pose_mj_mm(old_pos_mj, old_euler_mj)
+            self._do_move_tangentially_mj_fallback(
+                direction_degrees, step_mm
             )
-
+            self._edge_traversed = edge_traversed
+            self._last_snap_debug = (
+                f"{snap_core}|src=snapper->mj_fallback"
+                f"|dir={direction_degrees:.0f}|step={step_mm:.1f}"
+            )
+            self._wall_side_debug = str(
+                res.get("wall_side_debug", "")
+            )
+            return
+        
         # ═══ Propagate ═══
-        self._edge_traversed = bool(res.get("edge_traversed", False))
+        self._edge_traversed = edge_traversed
 
-        snap_core = str(res.get("snap_debug", ""))
-        moved = float(np.linalg.norm(
-            self._get_pos_mj_mm() - old_pos_mj
-        ))
+        final_pos_mj = self._get_pos_mj_mm()
+        moved = float(np.linalg.norm(final_pos_mj - old_pos_mj))
+
         self._last_snap_debug = (
-            f"{snap_core}|src=mj_mesh|d_mj={moved:.1f}"
+            f"{snap_core}|src=mj_mesh"
+            f"|mj_snap={int(snap_ok)}"
+            f"|d_mj={moved:.1f}"
             f"|dir={direction_degrees:.0f}|step={step_mm:.1f}"
         )
         self._wall_side_debug = str(res.get("wall_side_debug", ""))
-        
+
     def _do_move_tangentially_mj_fallback(
         self, direction_degrees, step_mm
     ):

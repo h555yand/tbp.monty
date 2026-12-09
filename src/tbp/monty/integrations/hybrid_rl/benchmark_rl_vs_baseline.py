@@ -68,7 +68,8 @@ EXPERIMENT_OVERRIDES = [
     "experiment=tutorial/surf_agent_2obj_eval_mujoco",
     f"experiment.config.model_name_or_path={PRETRAINED}",
     "experiment.config.show_sensor_output=false",
-    "experiment.config.eval_env_interface_args.object_names=[master_chef_can, cracker_box]", # master_chef_can, cracker_box 
+    "experiment.config.eval_env_interface_args.object_names=[master_chef_can, cracker_box]",
+    #"experiment.config.eval_env_interface_args.object_names=[mug, bowl]", 
     "experiment.config.n_eval_epochs=5",
     "experiment.config.max_eval_steps=50",
 ]
@@ -110,7 +111,7 @@ RL_CONFIG_BASE = {
     "mode": "adaptive",
     "eval_epsilon": 0.02,
     "strategic_eval_epsilon": 0.02,
-    "force_heuristic": True, 
+    "force_heuristic": False, 
     "save_every_n_episodes": 10,
     "adapt_q_dir": ADAPT_Q_DIR,
     "adapt_sac_dir": ADAPT_SAC_DIR,

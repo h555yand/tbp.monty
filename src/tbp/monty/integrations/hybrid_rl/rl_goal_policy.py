@@ -271,25 +271,6 @@ class RLGoalPolicy(MotorPolicy):
         self._nav_steps = 0
         self._last_termination = None
         self._prev_goals_reached = self._controller._total_goals_reached
-        
-        # ═══ Auto-detect object name from experiment ═══
-        if self._experiment_ref is not None:
-            try:
-                obj_name = self._get_object_name_from_experiment()
-                if obj_name and obj_name != self._last_loaded_object:
-                    self._last_loaded_object = obj_name
-                    self._bridge._adapter.update_object(
-                        mujoco_object_name=obj_name,
-                        mesh_name=obj_name,
-                    )
-                    logger.info("Updated mesh for %s", obj_name)
-            except Exception:
-                pass
-
-        self._bridge.set_goal(goal)
-
-        # ═══ NEW: Suppress GSG goal generation during RL navigation ═══
-        self._set_gsg_navigation_active(True)
 
         # ═══ 1) Save original Monty goal and start position ═══
         goal_pose_mm = self._bridge.goal_to_pose_mm(goal)
@@ -299,28 +280,50 @@ class RLGoalPolicy(MotorPolicy):
         ) * 1000.0
         self._monty_start_euler = self._bridge._adapter._get_euler_deg().copy()
 
-        # Update adapter center for shared sim
-        # ═══ CHANGED: Always re-discover object geometry ═══
-        # Objects change between episodes (master_chef_can → cracker_box),
-        # but adapter keeps center/extents from previous object.
-        # Old logic skipped discover if goal was near old center,
-        # causing wrong center for new object.
-        #
-        # Fix: always discover, using midpoint between agent and goal
-        # as hint (closer to true center than goal on object edge).
+        # ═══ 2) Update object geometry (mesh + center + extents) ═══
         if not self._bridge._adapter._owns_sim:
-            agent_pos_mm = self._bridge._adapter._get_pos_mj_mm()
-            goal_hint = (goal_pose_mm[:3] + agent_pos_mm) / 2.0
+            # Auto-detect object name
+            obj_name = ""
+            if self._experiment_ref is not None:
+                try:
+                    obj_name = self._get_object_name_from_experiment()
+                except Exception:
+                    pass
 
-            self._bridge._adapter.discover_object(hint_pos_mm=goal_hint)
+            if obj_name:
+                self._current_object_name = obj_name
+
+                # Load/update MJ mesh if object changed
+                if obj_name != self._last_loaded_object:
+                    self._last_loaded_object = obj_name
+                    self._bridge._adapter.update_object(
+                        mujoco_object_name=obj_name,
+                        mesh_name=obj_name,
+                    )
+                    logger.info("Updated mesh for %s", obj_name)
+
+            # Fallback: discover via ray cast (only if no mesh loaded)
+            if not self._bridge._adapter._has_cad:
+                agent_pos_mm = self._bridge._adapter._get_pos_mj_mm()
+                goal_hint = (goal_pose_mm[:3] + agent_pos_mm) / 2.0
+                self._bridge._adapter.discover_object(
+                    hint_pos_mm=goal_hint
+                )
 
             logger.info(
-                "  object props: center=%s extents=%s",
+                "  object props: center=%s extents=%s has_cad=%s",
                 self._bridge._adapter._mj_center_mm.round(1).tolist(),
                 self._bridge._adapter._mj_extents_mm.round(1).tolist(),
+                self._bridge._adapter._has_cad,
             )
 
-        # ═══ 2) Snap agent to surface ═══
+        # ═══ 3) Set goal (needs mesh for goal normal) ═══
+        self._bridge.set_goal(goal)
+
+        # ═══ 4) Suppress GSG goal generation during RL navigation ═══
+        self._set_gsg_navigation_active(True)
+
+        # ═══ 5) Snap agent to surface ═══
         original_snap = self._bridge._adapter._snap_max_dist
         self._bridge._adapter._snap_max_dist = 35.0
         snap_ok = self._bridge._adapter._snap_to_surface()
@@ -335,8 +338,8 @@ class RLGoalPolicy(MotorPolicy):
             start_sensor.get("depth", -1),
             start_sensor.get("on_object", False),
         )
-        
-        # ═══ NEW: Validate snap — agent must be on surface ═══
+
+        # Validate snap — agent must be on surface
         if not start_sensor.get("on_object", False):
             logger.info(
                 "  snap validation FAILED: depth=%.1f, on_object=%s. "
@@ -352,7 +355,9 @@ class RLGoalPolicy(MotorPolicy):
 
             if to_center_len > 1e-8:
                 to_center_dir = to_center / to_center_len
-                euler = self._bridge._adapter._look_at_direction(to_center_dir)
+                euler = self._bridge._adapter._look_at_direction(
+                    to_center_dir
+                )
                 self._bridge._adapter._set_pose_mj_mm(pos, euler)
 
                 self._bridge._adapter._snap_max_dist = 50.0
@@ -369,14 +374,47 @@ class RLGoalPolicy(MotorPolicy):
                     start_sensor.get("on_object", False),
                 )
 
-        # ═══ 3) Snap goal to surface ═══
+        # ═══ Additional validation: depth must be reasonable ═══
+        if start_sensor.get("depth", 100) > 10.0 and self._bridge._adapter._has_cad:
+            # Snap found wrong surface. Try snapping via mesh nearest.
+            snapper = self._bridge._adapter._ensure_snapper()
+            if snapper is not None:
+                agent_pos = self._bridge._adapter._get_pos_mj_mm()
+                closest, dist_s, face_s = snapper.mesh.nearest.on_surface([agent_pos])
+                normal_s = snapper.mesh.face_normals[face_s[0]].copy()
+                normal_s /= np.linalg.norm(normal_s) + 1e-12
+                to_agent = agent_pos - closest[0]
+                if np.dot(normal_s, to_agent) < 0:
+                    normal_s = -normal_s
+                
+                snap_pos = closest[0] + normal_s * 2.0
+                snap_euler = self._bridge._adapter._look_at_direction(-normal_s)
+                self._bridge._adapter._set_pose_mj_mm(
+                    snap_pos, self._bridge._adapter._normalize_euler(snap_euler)
+                )
+                
+                start_pos_mm = self._bridge._adapter._get_pos_mj_mm()
+                start_sensor = self._bridge._adapter.get_sensor_data()
+                
+                logger.info(
+                    "  mesh re-snap: depth=%.1f on_object=%s",
+                    start_sensor.get("depth", -1),
+                    start_sensor.get("on_object", False),
+                )
+                
+        # ═══ 6) Snap goal to surface ═══
         goal_pos = goal_pose_mm[:3].copy()
 
         agent_pos_backup = self._bridge._adapter._get_pos_mj_mm().copy()
         agent_euler_backup = self._bridge._adapter._get_euler_deg().copy()
 
-        obj_center_monty = np.array([0.0, 1500.0, 0.0])
-        to_obj = obj_center_monty - goal_pos
+        # Use mesh center if available, otherwise default
+        if self._bridge._adapter._has_cad:
+            obj_center = self._bridge._adapter._mj_center_mm
+        else:
+            obj_center = np.array([0.0, 1500.0, 0.0])
+
+        to_obj = obj_center - goal_pos
         to_obj_len = float(np.linalg.norm(to_obj))
         if to_obj_len > 1e-8:
             to_obj_dir = to_obj / to_obj_len
@@ -391,8 +429,12 @@ class RLGoalPolicy(MotorPolicy):
         self._bridge._adapter._snap_max_dist = original_snap
 
         if goal_snap_ok:
-            goal_surface_pos = self._bridge._adapter._get_pos_mj_mm().copy()
-            goal_surface_euler = self._bridge._adapter._get_euler_deg().copy()
+            goal_surface_pos = (
+                self._bridge._adapter._get_pos_mj_mm().copy()
+            )
+            goal_surface_euler = (
+                self._bridge._adapter._get_euler_deg().copy()
+            )
         else:
             goal_surface_pos = goal_pos
             goal_surface_euler = goal_euler
@@ -401,7 +443,10 @@ class RLGoalPolicy(MotorPolicy):
         goal_pose_mm_surface[:3] = goal_surface_pos
         goal_pose_mm_surface[3:6] = goal_surface_euler
 
-        self._bridge._adapter._set_pose_mj_mm(agent_pos_backup, agent_euler_backup)
+        # Restore agent position
+        self._bridge._adapter._set_pose_mj_mm(
+            agent_pos_backup, agent_euler_backup
+        )
 
         self._bridge._adapter._snap_max_dist = 35.0
         self._bridge._adapter._snap_to_surface()
@@ -413,20 +458,27 @@ class RLGoalPolicy(MotorPolicy):
         self._rl_goal_pose_mm = goal_pose_mm_surface.copy()
 
         logger.info(
-            "  goal snap: ok=%s monty=[%.1f,%.1f,%.1f] surface=[%.1f,%.1f,%.1f]",
+            "  goal snap: ok=%s monty=[%.1f,%.1f,%.1f] "
+            "surface=[%.1f,%.1f,%.1f]",
             goal_snap_ok, *goal_pos, *goal_surface_pos,
         )
 
-        # ═══ 4) Set RL goal (on surface) and start navigation ═══
-        self._controller.set_new_goal(goal_pose_mm_surface, start_pos_mm)
+        # ═══ 7) Set RL goal and start navigation ═══
+        self._controller.set_new_goal(
+            goal_pose_mm_surface, start_pos_mm
+        )
         self._bridge._adapter.set_goal(goal_pose_mm_surface)
 
         if self._manager:
             self._manager.arbitrator.start_episode(level=0)
 
-        dist = float(np.linalg.norm(goal_pose_mm_surface[:3] - start_pos_mm))
+        dist = float(np.linalg.norm(
+            goal_pose_mm_surface[:3] - start_pos_mm
+        ))
 
-        self._current_poses = [self._bridge._adapter.get_pose().copy()]
+        self._current_poses = [
+            self._bridge._adapter.get_pose().copy()
+        ]
         self._action_explanations = []
         self._action_short_labels = []
         self._start_distance = dist
@@ -434,16 +486,20 @@ class RLGoalPolicy(MotorPolicy):
         logger.info(
             "RLGoalPolicy: navigation started\n"
             "  monty_start=[%.1f, %.1f, %.1f]mm\n"
-            "  rl_start   =[%.1f, %.1f, %.1f]mm (depth=%.1f, on_obj=%s)\n"
+            "  rl_start   =[%.1f, %.1f, %.1f]mm "
+            "(depth=%.1f, on_obj=%s)\n"
             "  monty_goal =[%.1f, %.1f, %.1f]mm\n"
             "  rl_goal    =[%.1f, %.1f, %.1f]mm\n"
             "  dist=%.1fmm",
             *self._monty_start_pos_mm,
-            *start_pos_mm, start_sensor.get("depth", -1), start_sensor.get("on_object", False),
+            *start_pos_mm,
+            start_sensor.get("depth", -1),
+            start_sensor.get("on_object", False),
             *self._monty_goal_pose_mm[:3],
             *goal_pose_mm_surface[:3],
             dist,
         )
+
         # Reset directed exploration state
         self._last_observe_pos = None
         self._last_observe_step = 0

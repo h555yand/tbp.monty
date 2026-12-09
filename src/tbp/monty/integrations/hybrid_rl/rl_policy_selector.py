@@ -129,12 +129,6 @@ class RLPolicySelector(MotorPolicySelector):
         if gsg_goals:
             goal = highest_confidence_goal(gsg_goals)
 
-            # Object name: auto-detected in _start_navigation,
-            # fallback from goal metadata
-            fallback_name = self._extract_object_name(goal)
-            if fallback_name:
-                self._rl_goal.set_object_name(fallback_name)
-
             result = self._rl_goal(
                 ctx, observations, state, percept, goal,
             )
