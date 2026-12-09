@@ -149,7 +149,7 @@ python run.py experiment=tutorial/surf_agent_2obj_train_mujoco
 
 hybrid_rl setup:
 - Q-store, SAC models are downloaded at the first run. Current Q-store, SAC models are not final and in active development
-- for stable baseline level navigation hueristics are used by default ("force_heuristic": True,) 
+- for stable level navigation you can use hueristics by default ("force_heuristic": True,) 
 
 There are two modes to compare:
 MODES = {
