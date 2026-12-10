@@ -833,10 +833,12 @@ class MuJoCoEnvAdapter:
         return self._snapper
 
     def _check_is_hollow(self) -> bool:
-        """Check if mesh is hollow based on name."""
-        HOLLOW_MESHES = {"mug", "vase", "cup", "bowl"}
+        """Check if mesh is hollow based on YCB name."""
+        HOLLOW_MESHES = ("mug", "bowl", "cups", "pitcher", "skillet")
         if self._mesh_name is not None:
             name_lower = self._mesh_name.lower()
+            if "lid" in name_lower:
+                return False
             return any(h in name_lower for h in HOLLOW_MESHES)
         return False
 
