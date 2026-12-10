@@ -1,19 +1,16 @@
 """MuJoCo Environment Adapter for RL Goal Approach Controller.
 
 MuJoCo-first environment. All runtime data in MuJoCo frame (mm).
-CAD model (trimesh) used only at load time, converted to MuJoCo frame.
+Mesh extracted directly from MuJoCo model at runtime.
 
-Coordinate frames:
-    CAD frame: original mesh coordinates (mm), used by trimesh
-    MuJoCo frame: after refpos/refquat/scale transform (mm for positions)
-    
+Coordinate frame:
+    MuJoCo frame: world coordinates (mm for positions)
     All public API (get_pose, set_goal, sensor_data) uses MuJoCo frame in mm.
 """
 
 from __future__ import annotations
 
 import logging
-from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -27,7 +24,6 @@ from mujoco import mj_forward
 from PIL import Image as _Image, ImageDraw as _ImageDraw, ImageFont as _ImageFont
 
 from hybrid_rl.envs.surface.lightweight_env import LightweightEnv
-from hybrid_rl.envs.surface.visualize_env import add_text_overlay
 
 logger = logging.getLogger(__name__)
 
@@ -55,8 +51,6 @@ from tbp.monty.frameworks.sensors import Resolution2D, SensorConfig, SensorID
 from tbp.monty.frameworks.utils.sensor_processing import (
     principal_curvatures, surface_normal_total_least_squares,
 )
-from tbp.monty.simulators.mujoco.agents import SurfaceAgent
-from tbp.monty.simulators.mujoco.simulator import MuJoCoSimulator
 
 _AGENT_ID = AgentID("rl_agent")
 _SENSOR_ID = SensorID("depth_camera")
@@ -68,9 +62,6 @@ class MuJoCoEnvAdapter:
 
     def __init__(
         self,
-        mesh_path_mm: Optional[str] = None,
-        mujoco_object_name: str = "",
-        mujoco_data_path: str = "",
         sensor_resolution: Tuple[int, int] = (64, 64),
         zoom: float = _DEFAULT_ZOOM,
         hfov: float = _DEFAULT_HFOV,
@@ -79,14 +70,13 @@ class MuJoCoEnvAdapter:
         agent_id: str = "rl_agent",
         snap_max_dist: float = SNAP_MAX_DIST_DEFAULT,
     ):
+        assert external_sim is not None, (
+            "external_sim is required"
+        )
+
         self._agent_id_local = AgentID(agent_id)
         self._snap_max_dist = snap_max_dist
-
-        if external_sim is not None:
-            self._sensor_id_local = SensorID("patch")
-        else:
-            self._sensor_id_local = _SENSOR_ID
-
+        self._sensor_id_local = SensorID("patch")
         self._sensor_w, self._sensor_h = sensor_resolution
         self._zoom = zoom
         self._hfov = hfov
@@ -94,114 +84,26 @@ class MuJoCoEnvAdapter:
         if seed is not None:
             np.random.seed(seed)
 
-        # ═══ CAD vs no-CAD mode ═══
-        self._has_cad = mesh_path_mm is not None
-        self._mujoco_data_path_str = mujoco_data_path
+        # ═══ Mesh state (populated by update_object) ═══
+        self._has_cad = False
+        self._mj_mesh = None
+        self.mesh = None
+        self._mesh_name = None
 
-        if self._has_cad:
-            from tbp.monty.simulators.mujoco.objects import (
-                load_object_metadata, ObjectMetadata,
-            )
-            metadata_path = (
-                Path(mujoco_data_path) / mujoco_object_name / "metadata.json"
-            )
-            if metadata_path.exists():
-                metadata = load_object_metadata(
-                    metadata_path, mujoco_object_name
-                )
-            else:
-                metadata = ObjectMetadata()
-
-            self._mj_refpos = np.array(metadata.refpos, dtype=float)
-            self._mj_refquat = np.array(metadata.refquat, dtype=float)
-            self._mj_scale = np.array(metadata.scale, dtype=float)
-
-            rw, rx, ry, rz = self._mj_refquat
-            self._ref_rot = Rot.from_quat([rx, ry, rz, rw])
-            self._ref_rot_inv = Rot.from_quat([-rx, -ry, -rz, rw])
-
-            logger.info(
-                "MuJoCo metadata: refpos=%s, refquat=%s, scale=%s",
-                self._mj_refpos.tolist(),
-                self._mj_refquat.tolist(),
-                self._mj_scale.tolist(),
-            )
-
-            self._cad_mesh = trimesh.load(mesh_path_mm, force="mesh")
-            if isinstance(self._cad_mesh, trimesh.Scene):
-                self._cad_mesh = trimesh.util.concatenate(
-                    list(self._cad_mesh.geometry.values())
-                )
-
-            cad_center_mm = np.array(self._cad_mesh.centroid, dtype=float)
-            self._mj_center_mm = self._pos_cad_to_mj_mm(cad_center_mm)
-
-            cad_bounds_min = self._cad_mesh.bounds[0]
-            cad_bounds_max = self._cad_mesh.bounds[1]
-            mj_corners = np.array([
-                self._pos_cad_to_mj_mm(np.array([x, y, z]))
-                for x in [cad_bounds_min[0], cad_bounds_max[0]]
-                for y in [cad_bounds_min[1], cad_bounds_max[1]]
-                for z in [cad_bounds_min[2], cad_bounds_max[2]]
-            ])
-            self._mj_extents_mm = (
-                mj_corners.max(axis=0) - mj_corners.min(axis=0)
-            )
-
-            self._compute_up_direction_mj()
-            self.mesh = self._cad_mesh
-
-        else:
-            assert external_sim is not None, (
-                "mesh_path_mm is required when external_sim is not provided"
-            )
-            self._cad_mesh = None
-            self.mesh = None
-
-            self._mj_refpos = np.zeros(3)
-            self._mj_refquat = np.array([1.0, 0.0, 0.0, 0.0])
-            self._mj_scale = np.ones(3)
-            self._ref_rot = Rot.identity()
-            self._ref_rot_inv = Rot.identity()
-
-            self._mj_center_mm = np.zeros(3)
-            self._mj_extents_mm = np.array([100.0, 100.0, 100.0])
-            self.up_direction = np.array([0.0, 1.0, 0.0])
-            self.up_sign = 1.0
-            self.height_axis = 1
-            self.open_edge_height = 0.0
-            self._bottom_height_mj = 0.0
-
-            logger.info("MuJoCo adapter: no-CAD mode (shared simulator)")
+        self._mj_center_mm = np.zeros(3)
+        self._mj_extents_mm = np.array([100.0, 100.0, 100.0])
+        self.up_direction = np.array([0.0, 1.0, 0.0])
+        self.up_sign = 1.0
+        self.height_axis = 1
+        self.open_edge_height = 0.0
+        self._bottom_height_mj = 0.0
 
         # ═══ MuJoCo simulator ═══
-        if external_sim is not None:
-            self._sim = external_sim
-            self._owns_sim = False
-        else:
-            assert self._has_cad, "Standalone simulator requires mesh_path_mm"
-            res = Resolution2D(width=self._sensor_w, height=self._sensor_h)
-            sensor_configs = {
-                _SENSOR_ID: SensorConfig(
-                    resolution=res, zoom=zoom, semantic=True,
-                )
-            }
-            agent_factory = partial(
-                SurfaceAgent,
-                agent_id=self._agent_id_local,
-                sensor_configs=sensor_configs,
-            )
-            self._sim = MuJoCoSimulator(
-                agents=[agent_factory], data_path=mujoco_data_path,
-            )
-            self._sim.add_object(mujoco_object_name)
-            self._sim.model.vis.global_.offwidth = 256
-            self._sim.model.vis.global_.offheight = 256
-            self._owns_sim = True
+        self._sim = external_sim
+        self._owns_sim = False
 
         logger.info(
-            "MuJoCo initialized: object='%s', has_cad=%s",
-            mujoco_object_name, self._has_cad,
+            "MuJoCo adapter: shared simulator mode"
         )
 
         # ═══ Monty transforms ═══
@@ -221,7 +123,6 @@ class MuJoCoEnvAdapter:
 
         # ═══ Episode state ═══
         self._current_goal: Optional[np.ndarray] = None
-        self._current_goal_cad: Optional[np.ndarray] = None
         self._goal_normal_mj: Optional[List[float]] = None
         self._passed_through = False
         self._detach_had_collision = False
@@ -235,21 +136,20 @@ class MuJoCoEnvAdapter:
         self._last_snap_debug = ""
         self._wall_side_debug = ""
 
-        # ═══ NEW: MeshSurfaceSnapper (lazy init) ═══
+        # ═══ MeshSurfaceSnapper (lazy init) ═══
         self._snapper = None
 
+    # ═══════════════════════════════════════════════════
+    # Object management
+    # ═══════════════════════════════════════════════════
+
     def _compute_up_direction_from_mesh(self):
-        """Compute up direction from current mesh (MJ or CAD frame)."""
-        if self._mj_mesh is not None:
-            mesh = self._mj_mesh
-        elif self._cad_mesh is not None:
-            mesh = self._cad_mesh
-        else:
+        """Compute up direction from current MJ mesh."""
+        if self._mj_mesh is None:
             return
 
-        # Use same logic as LightweightEnv._compute_up_direction
         temp = object.__new__(LightweightEnv)
-        temp.mesh = mesh
+        temp.mesh = self._mj_mesh
         temp._compute_up_direction()
 
         self.up_direction = temp.up_direction.copy()
@@ -257,12 +157,11 @@ class MuJoCoEnvAdapter:
         self.up_sign = temp.up_sign
         self.open_edge_height = temp.open_edge_height
 
-        # Bottom height
         h = self.height_axis
         if self.up_sign > 0:
-            self._bottom_height_mj = float(mesh.bounds[0][h])
+            self._bottom_height_mj = float(self._mj_mesh.bounds[0][h])
         else:
-            self._bottom_height_mj = float(mesh.bounds[1][h])
+            self._bottom_height_mj = float(self._mj_mesh.bounds[1][h])
 
         logger.info(
             "up_direction=%s, height_axis=%d, up_sign=%.0f, "
@@ -276,18 +175,14 @@ class MuJoCoEnvAdapter:
         self,
         mujoco_object_name: str,
         mesh_name: Optional[str] = None,
-        mesh_path: Optional[str] = None,  # kept for CAD fallback
-        mesh_units: str = "mm",
     ):
         """Update mesh when object changes between episodes.
-        
-        Extracts mesh directly from MuJoCo (preferred).
-        Falls back to CAD file if MuJoCo extraction fails.
+
+        Extracts mesh directly from MuJoCo model.
         """
         self._snapper = None
         self._mesh_name = mesh_name
 
-        # ═══ Try to extract mesh from MuJoCo (preferred) ═══
         # Search for geom by object name
         mj_mesh = None
         geom_name = None
@@ -302,13 +197,10 @@ class MuJoCoEnvAdapter:
                     break
 
         if mj_mesh is not None:
-            # MJ mesh extracted — works in MJ world frame (mm)
             self._mj_mesh = mj_mesh
-            self._snapper_frame = "mj"  # snapper works in MJ frame
             self._has_cad = True
             self.mesh = mj_mesh
 
-            # Update center/extents from mesh
             self._mj_center_mm = np.array(mj_mesh.centroid, dtype=float)
             bounds = mj_mesh.bounds
             self._mj_extents_mm = bounds[1] - bounds[0]
@@ -320,108 +212,64 @@ class MuJoCoEnvAdapter:
                 self._mj_center_mm.round(1).tolist(),
                 self._mj_extents_mm.round(1).tolist(),
             )
-
-        elif mesh_path and os.path.exists(mesh_path):
-            # Fallback: load CAD mesh (for standalone mode)
-            self._cad_mesh = trimesh.load(mesh_path, force="mesh")
-            if isinstance(self._cad_mesh, trimesh.Scene):
-                self._cad_mesh = trimesh.util.concatenate(
-                    list(self._cad_mesh.geometry.values())
-                )
-            if mesh_units == "m":
-                self._cad_mesh.apply_scale(MM_PER_M)
-            self._mj_mesh = None
-            self._snapper_frame = "cad"
-            self._has_cad = True
-            self.mesh = self._cad_mesh
-            logger.info("update_object: using CAD mesh (fallback)")
-
         else:
             self._mj_mesh = None
             self._has_cad = False
             logger.warning("update_object: no mesh available")
             return
 
-        # Recompute up direction
         self._compute_up_direction_from_mesh()
 
-    # ═══════════════════════════════════════════════════
-    # Coordinate conversion
-    # ═══════════════════════════════════════════════════
+    def _extract_mj_mesh(self, geom_name: str):
+        """Extract trimesh from MuJoCo geom in world frame (mm).
 
-    def _pos_cad_to_mj_m(self, pos_cad_mm: np.ndarray) -> np.ndarray:
-        """CAD mm → MuJoCo meters."""
-        pos_m = pos_cad_mm / MM_PER_M
-        pos_shifted = pos_m - self._mj_refpos
-        pos_rotated = self._ref_rot_inv.apply(pos_shifted)
-        return pos_rotated * self._mj_scale
+        Returns trimesh.Trimesh or None if geom is not a mesh.
+        """
+        model = self._sim.model
+        data = self._sim.data
 
-    def _pos_cad_to_mj_mm(self, pos_cad_mm: np.ndarray) -> np.ndarray:
-        """CAD mm → MuJoCo mm."""
-        return self._pos_cad_to_mj_m(pos_cad_mm) * MM_PER_M
+        geom_id = mujoco.mj_name2id(
+            model, mujoco.mjtObj.mjOBJ_GEOM, geom_name
+        )
+        if geom_id < 0 or model.geom_type[geom_id] != 7:
+            return None
 
-    def _dir_cad_to_mj(self, dir_cad: np.ndarray) -> np.ndarray:
-        """Direction CAD → MuJoCo (rotation only)."""
-        return self._ref_rot_inv.apply(dir_cad)
+        mesh_id = model.geom_dataid[geom_id]
+        if mesh_id < 0:
+            return None
 
-    def _dir_mj_to_cad(self, dir_mj: np.ndarray) -> np.ndarray:
-        """Direction MuJoCo → CAD."""
-        return self._ref_rot.apply(dir_mj)
+        vert_start = model.mesh_vertadr[mesh_id]
+        vert_count = model.mesh_vertnum[mesh_id]
+        verts = model.mesh_vert[vert_start:vert_start + vert_count].copy()
 
-    def _pos_mj_mm_to_cad_mm(self, pos_mj_mm: np.ndarray) -> np.ndarray:
-        """MuJoCo mm → CAD mm."""
-        pos_mj_m = pos_mj_mm / MM_PER_M
-        pos_unscaled = pos_mj_m / self._mj_scale
-        pos_unrotated = self._ref_rot.apply(pos_unscaled)
-        pos_cad_m = pos_unrotated + self._mj_refpos
-        return pos_cad_m * MM_PER_M
+        face_start = model.mesh_faceadr[mesh_id]
+        face_count = model.mesh_facenum[mesh_id]
+        faces = model.mesh_face[face_start:face_start + face_count].copy()
 
-    # ═══════════════════════════════════════════════════
-    # Up direction (CAD → MuJoCo)
-    # ═══════════════════════════════════════════════════
+        geom_pos = data.geom_xpos[geom_id]
+        geom_mat = data.geom_xmat[geom_id].reshape(3, 3)
+        verts_world = (geom_mat @ verts.T).T + geom_pos
+        verts_world_mm = verts_world * MM_PER_M
 
-    def _compute_up_direction_mj(self):
-        """Compute up direction in MuJoCo frame."""
-        temp = object.__new__(LightweightEnv)
-        temp.mesh = self._cad_mesh
-        temp._compute_up_direction()
+        mesh = trimesh.Trimesh(
+            vertices=verts_world_mm, faces=faces, process=False
+        )
 
-        self.up_direction = self._dir_cad_to_mj(temp.up_direction)
-        self.up_direction /= (np.linalg.norm(self.up_direction) + 1e-12)
-        self.height_axis = int(np.argmax(np.abs(self.up_direction)))
-        self.up_sign = float(np.sign(self.up_direction[self.height_axis]))
-
-        cad_edge = temp.open_edge_height
-        edge_point_cad = np.zeros(3)
-        edge_point_cad[temp.height_axis] = cad_edge
-        edge_point_mj = self._pos_cad_to_mj_mm(edge_point_cad)
-        self.open_edge_height = edge_point_mj[self.height_axis]
-
-        # Cache CAD-frame up params for snapper
-        self._cad_up_direction = temp.up_direction.copy()
-        self._cad_height_axis = temp.height_axis
-        self._cad_up_sign = temp.up_sign
-        self._cad_open_edge_height = temp.open_edge_height
-
-        cad_bounds = self._cad_mesh.bounds
-        mj_corners = np.array([
-            self._pos_cad_to_mj_mm(np.array([x, y, z]))
-            for x in [cad_bounds[0][0], cad_bounds[1][0]]
-            for y in [cad_bounds[0][1], cad_bounds[1][1]]
-            for z in [cad_bounds[0][2], cad_bounds[1][2]]
-        ])
-        h = self.height_axis
-        if self.up_sign > 0:
-            self._bottom_height_mj = float(mj_corners.min(axis=0)[h])
-        else:
-            self._bottom_height_mj = float(mj_corners.max(axis=0)[h])
+        logger.info(
+            "Extracted MJ mesh '%s': %d verts, %d faces, "
+            "bounds_mm=%s .. %s",
+            geom_name, vert_count, face_count,
+            verts_world_mm.min(axis=0).round(1).tolist(),
+            verts_world_mm.max(axis=0).round(1).tolist(),
+        )
+        return mesh
 
     # ═══════════════════════════════════════════════════
-    # Runtime object discovery (no CAD)
+    # Runtime object discovery (no mesh)
     # ═══════════════════════════════════════════════════
 
     def discover_object(self, hint_pos_mm: Optional[np.ndarray] = None):
-        """Discover object geometry via MuJoCo ray cast. No CAD needed."""
+        """Discover object geometry via MuJoCo ray cast. No mesh needed."""
         if hint_pos_mm is None:
             hint_pos_mm = self._get_pos_mj_mm()
 
@@ -521,6 +369,44 @@ class MuJoCoEnvAdapter:
             self._bottom_height_mj = center[h] - half_h
         else:
             self._bottom_height_mj = center[h] + half_h
+
+    def _estimate_extents_runtime(self):
+        center = self._mj_center_mm
+        half_extents = np.zeros(3)
+        far_dist = 500.0
+
+        for axis in range(3):
+            for sign in [1.0, -1.0]:
+                direction = np.zeros(3)
+                direction[axis] = -sign
+                origin = center.copy()
+                origin[axis] += sign * far_dist
+                hit = self._mj_ray_cast(origin, direction)
+                if 0 < hit < far_dist:
+                    half_extents[axis] = max(
+                        half_extents[axis], far_dist - hit
+                    )
+
+        for axis in range(3):
+            other_axes = [i for i in range(3) if i != axis]
+            for offset in [-20.0, 0.0, 20.0]:
+                for sign in [1.0, -1.0]:
+                    direction = np.zeros(3)
+                    direction[axis] = -sign
+                    origin = center.copy()
+                    origin[axis] += sign * far_dist
+                    origin[other_axes[0]] += offset
+                    hit = self._mj_ray_cast(origin, direction)
+                    if 0 < hit < far_dist:
+                        half_extents[axis] = max(
+                            half_extents[axis], far_dist - hit
+                        )
+
+        extents = half_extents * 2.0
+        for axis in range(3):
+            if extents[axis] < 1.0:
+                extents[axis] = 100.0
+        return extents
 
     # ═══════════════════════════════════════════════════
     # Helpers
@@ -657,103 +543,22 @@ class MuJoCoEnvAdapter:
                 except Exception:
                     pass
 
-        if not self._owns_sim:
-            pos = self._get_pos_mj_mm()
-            euler = self._get_euler_deg()
-            rot_check = Rot.from_euler("xyz", euler, degrees=True)
-            fwd = rot_check.apply([0, 0, -1])
-            ray_depth = self._mj_ray_cast(pos, fwd)
-            if ray_depth > 0:
-                depth_mm = ray_depth
-                on_object = ray_depth < ON_OBJECT_DEPTH_MM
-                if point_normal is None and on_object:
-                    point_normal = (-fwd).tolist()
+        # Shared sim: use ray cast for more accurate depth
+        pos = self._get_pos_mj_mm()
+        euler = self._get_euler_deg()
+        rot_check = Rot.from_euler("xyz", euler, degrees=True)
+        fwd = rot_check.apply([0, 0, -1])
+        ray_depth = self._mj_ray_cast(pos, fwd)
+        if ray_depth > 0:
+            depth_mm = ray_depth
+            on_object = ray_depth < ON_OBJECT_DEPTH_MM
+            if point_normal is None and on_object:
+                point_normal = (-fwd).tolist()
 
         return {
             "depth_mm": depth_mm, "point_normal": point_normal,
             "k1_mm": k1_mm, "k2_mm": k2_mm, "on_object": on_object,
         }
-
-    # ═══════════════════════════════════════════════════
-    # same_side
-    # ═══════════════════════════════════════════════════
-
-    def _compute_same_side(self, agent_normal):
-        if self._goal_normal_mj is None:
-            return True
-
-        agent_pos = self._get_pos_mj_mm()
-        goal_pos = self._current_goal[:3]
-        center = self._mj_center_mm
-        h = self.height_axis
-
-        a_from_c = (agent_pos - center).copy()
-        g_from_c = (goal_pos - center).copy()
-        a_from_c[h] = 0
-        g_from_c[h] = 0
-
-        a_len = np.linalg.norm(a_from_c)
-        g_len = np.linalg.norm(g_from_c)
-
-        if a_len < 1e-8 or g_len < 1e-8:
-            return True
-
-        horiz_dot = np.dot(a_from_c / a_len, g_from_c / g_len)
-        if horiz_dot < -0.3:
-            return False
-
-        gn = np.array(self._goal_normal_mj, dtype=float)
-        gn[h] = 0
-        gn_len = np.linalg.norm(gn)
-
-        if gn_len < 0.3:
-            return True
-
-        goal_outward = np.dot(gn / gn_len, g_from_c / g_len) > 0
-
-        ray_from_center = self._mj_ray_cast(center, a_from_c / a_len)
-        agent_outward = (
-            ray_from_center > 0 and ray_from_center < a_len - 2.0
-        )
-
-        return agent_outward == goal_outward
-
-    def _compute_same_side_old(self, agent_normal):
-        if self._goal_normal_mj is None:
-            return True
-        agent_pos = self._get_pos_mj_mm()
-        goal_pos = self._current_goal[:3]
-        agent_outward = not self._is_point_inside_mj(agent_pos)
-        goal_outward = not self._is_point_inside_mj(goal_pos)
-        return agent_outward == goal_outward
-
-    def _is_point_inside_mj(self, pos_mj_mm):
-        """Position-based inside/outside test via horizontal ray cast."""
-        center = self._mj_center_mm
-        h = self.height_axis
-
-        point_height = pos_mj_mm[h]
-        rim_height = self.open_edge_height
-        if (point_height - rim_height) * self.up_sign > 0:
-            return False
-
-        if (self._bottom_height_mj - point_height) * self.up_sign > 5.0:
-            return False
-
-        from_center = pos_mj_mm - center
-        from_center_horiz = from_center.copy()
-        from_center_horiz[h] = 0.0
-        horiz_dist = float(np.linalg.norm(from_center_horiz))
-
-        if horiz_dist < 1e-8:
-            return True
-
-        direction = -from_center_horiz / horiz_dist
-        hit = self._mj_ray_cast(pos_mj_mm, direction)
-
-        if hit > 0 and hit < horiz_dist + 5.0:
-            return False
-        return True
 
     # ═══════════════════════════════════════════════════
     # path_blocked
@@ -812,20 +617,30 @@ class MuJoCoEnvAdapter:
             return False
         return hit_dist < (dist - 2.0)
 
-    def _check_path_blocked_old(self, goal_pos_mj_mm: np.ndarray) -> bool:
-        agent_pos = self._get_pos_mj_mm()
-        direction = goal_pos_mj_mm - agent_pos
-        dist_to_goal = float(np.linalg.norm(direction))
-        if dist_to_goal < 1e-8:
-            return False
-        hit_dist = self._mj_ray_cast(agent_pos, direction)
-        if hit_dist < 0:
-            return False
-        return hit_dist < (dist_to_goal - 2.0)
+    # ═══════════════════════════════════════════════════
+    # Goal management
+    # ═══════════════════════════════════════════════════
 
-    # ═══════════════════════════════════════════════════
-    # Surface point generation
-    # ═══════════════════════════════════════════════════
+    def set_goal(self, goal_pose):
+        """Set goal in MuJoCo mm."""
+        self._current_goal = np.array(goal_pose, dtype=float)
+        if self._has_cad and self._mj_mesh is not None:
+            self._goal_normal_mj = self._get_goal_normal_from_mesh(
+                goal_pose[:3]
+            )
+        else:
+            self._goal_normal_mj = self._get_goal_normal_runtime(
+                goal_pose[:3]
+            )
+
+    def _get_goal_normal_from_mesh(
+        self, goal_pos_mj_mm: np.ndarray
+    ) -> List[float]:
+        """Get goal normal from MJ mesh (already in MJ frame)."""
+        _, _, face_id = self._mj_mesh.nearest.on_surface([goal_pos_mj_mm])
+        normal = self._mj_mesh.face_normals[face_id[0]].copy()
+        normal /= (np.linalg.norm(normal) + 1e-12)
+        return normal.tolist()
 
     def _get_goal_normal_runtime(self, goal_pos_mm):
         center = self._mj_center_mm
@@ -839,86 +654,6 @@ class MuJoCoEnvAdapter:
             return (-to_center_dir).tolist()
         return [0.0, 1.0, 0.0]
 
-    def get_random_surface_point(self, **kwargs) -> np.ndarray:
-        """Generate random surface point. Returns 6D pose in MuJoCo mm."""
-        if not self._has_cad:
-            raise RuntimeError(
-                "get_random_surface_point requires CAD mesh."
-            )
-        if "reference_pos" in kwargs and kwargs["reference_pos"] is not None:
-            ref_mj_mm = np.array(kwargs["reference_pos"], dtype=float)
-            kwargs["reference_pos"] = self._pos_mj_mm_to_cad_mm(ref_mj_mm)
-
-        temp = object.__new__(LightweightEnv)
-        temp.mesh = self._cad_mesh
-        up_cad = self._dir_mj_to_cad(self.up_direction)
-        temp.up_direction = up_cad
-        temp.height_axis = int(np.argmax(np.abs(up_cad)))
-        temp.up_sign = float(np.sign(up_cad[temp.height_axis]))
-        temp.open_edge_height = (
-            self._cad_mesh.bounds[1][temp.height_axis]
-            if temp.up_sign > 0
-            else self._cad_mesh.bounds[0][temp.height_axis]
-        )
-
-        def cad_look_at(direction):
-            d = np.asarray(direction, dtype=float)
-            d /= (np.linalg.norm(d) + 1e-12)
-            r, _ = Rot.align_vectors([d], [[0, 0, -1]])
-            return r.as_euler("xyz", degrees=True)
-
-        temp._look_at_direction = cad_look_at
-
-        cad_pose = temp.get_random_surface_point(**kwargs)
-
-        pos_mj_mm = self._pos_cad_to_mj_mm(cad_pose[:3])
-
-        cad_rot = Rot.from_euler("xyz", cad_pose[3:], degrees=True)
-        forward_cad = cad_rot.apply([0, 0, -1])
-        forward_mj = self._dir_cad_to_mj(forward_cad)
-        euler_mj = self._look_at_direction(forward_mj)
-
-        return np.concatenate([pos_mj_mm, euler_mj])
-
-    def set_goal(self, goal_pose):
-        """Set goal in MuJoCo mm."""
-        self._current_goal = np.array(goal_pose, dtype=float)
-        if self._has_cad:
-            if self._mj_mesh is not None:
-                # MJ mesh mode — goal normal directly from MJ mesh
-                self._goal_normal_mj = self._get_goal_normal_from_mesh(
-                    goal_pose[:3]
-                )
-            else:
-                # CAD mesh mode — convert and get normal
-                goal_pos_cad_mm = self._pos_mj_mm_to_cad_mm(goal_pose[:3])
-                self._goal_normal_mj = self._get_goal_normal_mj(goal_pos_cad_mm)
-        else:
-            self._goal_normal_mj = self._get_goal_normal_runtime(
-                goal_pose[:3]
-            )
-
-    def _get_goal_normal_from_mesh(self, goal_pos_mj_mm: np.ndarray) -> List[float]:
-        """Get goal normal from MJ mesh (already in MJ frame)."""
-        _, _, face_id = self._mj_mesh.nearest.on_surface([goal_pos_mj_mm])
-        normal = self._mj_mesh.face_normals[face_id[0]].copy()
-        normal /= (np.linalg.norm(normal) + 1e-12)
-        return normal.tolist()
-        
-    def _get_goal_normal_mj(
-        self, goal_pos_cad_mm: np.ndarray
-    ) -> List[float]:
-        """Get goal normal from CAD, convert to MuJoCo frame."""
-        if not self._has_cad:
-            raise RuntimeError("_get_goal_normal_mj requires CAD mesh")
-        _, _, face_id = self._cad_mesh.nearest.on_surface(
-            [goal_pos_cad_mm]
-        )
-        normal_cad = self._cad_mesh.face_normals[face_id[0]]
-        normal_mj = self._dir_cad_to_mj(normal_cad)
-        normal_mj /= (np.linalg.norm(normal_mj) + 1e-12)
-        return normal_mj.tolist()
-
     # ═══════════════════════════════════════════════════
     # Core interface
     # ═══════════════════════════════════════════════════
@@ -928,49 +663,18 @@ class MuJoCoEnvAdapter:
         self._detach_had_collision = False
         self._edge_traversed = False
         self._current_goal = None
-        self._current_goal_cad = None
         self._goal_normal_mj = None
         self._prev_normal = None
         self._last_detach_sub_steps = 1
 
         if position is not None:
-            if self._has_cad:
-                pos_mj_mm = self._pos_cad_to_mj_mm(
-                    np.array(position, dtype=float)
-                )
-                if rotation is not None:
-                    cad_rot = Rot.from_euler("xyz", rotation, degrees=True)
-                    fwd_cad = cad_rot.apply([0, 0, -1])
-                    fwd_mj = self._dir_cad_to_mj(fwd_cad)
-                    euler = self._look_at_direction(fwd_mj)
-                else:
-                    euler = np.zeros(3)
-            else:
-                pos_mj_mm = np.array(position, dtype=float)
-                if rotation is not None:
-                    euler = np.array(rotation, dtype=float)
-                else:
-                    euler = np.zeros(3)
+            pos_mj_mm = np.array(position, dtype=float)
+            euler = (
+                np.array(rotation, dtype=float)
+                if rotation is not None else np.zeros(3)
+            )
         else:
-            if self._has_cad:
-                points, face_ids = self._cad_mesh.sample(
-                    1, return_index=True,
-                )
-                normal_cad = self._cad_mesh.face_normals[face_ids[0]]
-                pos_cad_mm = points[0] + normal_cad * 2.0
-                pos_mj_mm = self._pos_cad_to_mj_mm(pos_cad_mm)
-                normal_mj = self._dir_cad_to_mj(-normal_cad)
-                euler = self._look_at_direction(normal_mj)
-
-                if rotation is not None:
-                    cad_rot = Rot.from_euler("xyz", rotation, degrees=True)
-                    fwd_cad = cad_rot.apply([0, 0, -1])
-                    fwd_mj = self._dir_cad_to_mj(fwd_cad)
-                    euler = self._look_at_direction(fwd_mj)
-            else:
-                raise RuntimeError(
-                    "Random reset requires CAD mesh."
-                )
+            raise RuntimeError("Random reset requires position.")
 
         euler = self._normalize_euler(euler)
         self._set_pose_mj_mm(pos_mj_mm, euler)
@@ -985,6 +689,7 @@ class MuJoCoEnvAdapter:
         goal_normal = self._goal_normal_mj
         path_blocked = False
         same_side = True
+
         if self._current_goal is not None:
             snapper = self._ensure_snapper() if self._has_cad else None
             if snapper is not None:
@@ -1102,94 +807,42 @@ class MuJoCoEnvAdapter:
         return self.get_sensor_data()
 
     # ═══════════════════════════════════════════════════
-    # Tangential move (NEW: delegated to MeshSurfaceSnapper)
+    # Tangential move (MeshSurfaceSnapper + MJ snap)
     # ═══════════════════════════════════════════════════
 
     def _ensure_snapper(self):
-        """Lazy-init snapper on MJ mesh (preferred) or CAD mesh."""
+        """Lazy-init snapper on MJ mesh."""
         if self._snapper is not None:
             return self._snapper
+
+        if self._mj_mesh is None:
+            return None
 
         from hybrid_rl.envs.surface.mesh_surface_snapper import (
             MeshSurfaceSnapper,
         )
 
-        if self._mj_mesh is not None:
-            mesh = self._mj_mesh
-        elif self._cad_mesh is not None:
-            mesh = self._cad_mesh
-        else:
-            return None
-
         self._snapper = MeshSurfaceSnapper(
-            mesh=mesh,
+            mesh=self._mj_mesh,
             up_direction=self.up_direction,
             height_axis=self.height_axis,
             up_sign=self.up_sign,
             open_edge_height=self.open_edge_height,
-            is_hollow=self._check_is_hollow_cad(),
+            is_hollow=self._check_is_hollow(),
         )
         return self._snapper
 
-    def _check_is_hollow_cad(self) -> bool:
-        """Check if CAD mesh is hollow. Uses same logic as LightweightEnv."""
-        # If mesh_name available from object name, use it
-        # Otherwise default to False (safe)
-        # return False  # TODO: pass mesh_name or is_hollow from config
+    def _check_is_hollow(self) -> bool:
+        """Check if mesh is hollow based on name."""
         HOLLOW_MESHES = {"mug", "vase", "cup", "bowl"}
         if self._mesh_name is not None:
-            # Check if any hollow keyword is in the name
             name_lower = self._mesh_name.lower()
             return any(h in name_lower for h in HOLLOW_MESHES)
         return False
 
-    def _extract_mj_mesh(self, geom_name: str):
-        """Extract trimesh from MuJoCo geom in world frame (mm).
-        
-        Returns trimesh.Trimesh or None if geom is not a mesh.
-        """
-        model = self._sim.model
-        data = self._sim.data
-
-        geom_id = mujoco.mj_name2id(
-            model, mujoco.mjtObj.mjOBJ_GEOM, geom_name
-        )
-        if geom_id < 0 or model.geom_type[geom_id] != 7:
-            return None
-
-        mesh_id = model.geom_dataid[geom_id]
-        if mesh_id < 0:
-            return None
-
-        vert_start = model.mesh_vertadr[mesh_id]
-        vert_count = model.mesh_vertnum[mesh_id]
-        verts = model.mesh_vert[vert_start:vert_start + vert_count].copy()
-
-        face_start = model.mesh_faceadr[mesh_id]
-        face_count = model.mesh_facenum[mesh_id]
-        faces = model.mesh_face[face_start:face_start + face_count].copy()
-
-        geom_pos = data.geom_xpos[geom_id]
-        geom_mat = data.geom_xmat[geom_id].reshape(3, 3)
-        verts_world = (geom_mat @ verts.T).T + geom_pos
-        verts_world_mm = verts_world * MM_PER_M
-
-        mesh = trimesh.Trimesh(
-            vertices=verts_world_mm, faces=faces, process=False
-        )
-
-        logger.info(
-            "Extracted MJ mesh '%s': %d verts, %d faces, "
-            "bounds_mm=%s .. %s",
-            geom_name, vert_count, face_count,
-            verts_world_mm.min(axis=0).round(1).tolist(),
-            verts_world_mm.max(axis=0).round(1).tolist(),
-        )
-        return mesh
-
     def _do_move_tangentially(self, direction_degrees, step_mm):
         """Tangential move via snapper (MJ mesh) + MJ snap.
-        
+
         1. Snapper navigates on extracted MJ mesh (edge traversal, hollow)
         2. MJ _snap_to_surface finalizes position + orientation
         3. If MJ snap fails — rollback + MJ fallback
@@ -1205,7 +858,6 @@ class MuJoCoEnvAdapter:
         old_pos_mj = self._get_pos_mj_mm().copy()
         old_euler_mj = self._get_euler_deg().copy()
 
-        # ═══ Snapper in MJ frame — NO coordinate conversion ═══
         pose = np.concatenate([old_pos_mj, old_euler_mj])
 
         goal_pos = None
@@ -1224,16 +876,11 @@ class MuJoCoEnvAdapter:
         edge_traversed = bool(res.get("edge_traversed", False))
         snap_core = str(res.get("snap_debug", ""))
 
-        # ═══ Place agent at snapper position ═══
         self._set_pose_mj_mm(
             new_pose[:3], self._normalize_euler(new_pose[3:6])
         )
 
-        # ═══ Post: MJ snap for physical precision ═══
-        # Snapper uses trimesh face_normals, MuJoCo uses interpolated
-        # vertex normals. On curved surfaces (mug, cylinder) the
-        # difference can be large enough that agent "looks" away
-        # from MJ surface → depth=100. Full MJ snap fixes this.
+        # Post: MJ snap for physical precision
         snapper_rot = Rot.from_euler(
             "xyz", new_pose[3:6], degrees=True
         )
@@ -1244,15 +891,13 @@ class MuJoCoEnvAdapter:
             prev_normal=snapper_normal.tolist()
         )
 
-        # Verify snap quality — must be on surface
+        # Verify snap quality
         if snap_ok:
             post_check = self._render_and_extract()
             if post_check["depth_mm"] > ON_OBJECT_DEPTH_MM:
-                snap_ok = False  # snap found wrong surface
+                snap_ok = False
 
         if not snap_ok:
-            # MJ snap failed or found wrong surface.
-            # Rollback and use MJ-only fallback.
             self._set_pose_mj_mm(old_pos_mj, old_euler_mj)
             self._do_move_tangentially_mj_fallback(
                 direction_degrees, step_mm
@@ -1266,8 +911,7 @@ class MuJoCoEnvAdapter:
                 res.get("wall_side_debug", "")
             )
             return
-        
-        # ═══ Propagate ═══
+
         self._edge_traversed = edge_traversed
 
         final_pos_mj = self._get_pos_mj_mm()
@@ -1284,11 +928,7 @@ class MuJoCoEnvAdapter:
     def _do_move_tangentially_mj_fallback(
         self, direction_degrees, step_mm
     ):
-        """Simple MJ-based tangential move without CAD snapper.
-
-        Used when no CAD mesh is available. Moves along tangent
-        plane estimated from MuJoCo normal, then snaps via MJ ray cast.
-        """
+        """Simple MJ-based tangential move without mesh snapper."""
         self._last_snap_debug = ""
         pos = self._get_pos_mj_mm()
         euler = self._get_euler_deg()
@@ -1379,7 +1019,7 @@ class MuJoCoEnvAdapter:
         self._set_pose_mj_mm(old_pos, old_euler)
 
     # ═══════════════════════════════════════════════════
-    # MJ-native snap (kept for fallback / future robot use)
+    # MJ-native snap
     # ═══════════════════════════════════════════════════
 
     def _snap_to_surface(self, prev_normal=None):
@@ -1542,44 +1182,6 @@ class MuJoCoEnvAdapter:
 
         return True
 
-    def _estimate_extents_runtime(self):
-        center = self._mj_center_mm
-        half_extents = np.zeros(3)
-        far_dist = 500.0
-
-        for axis in range(3):
-            for sign in [1.0, -1.0]:
-                direction = np.zeros(3)
-                direction[axis] = -sign
-                origin = center.copy()
-                origin[axis] += sign * far_dist
-                hit = self._mj_ray_cast(origin, direction)
-                if 0 < hit < far_dist:
-                    half_extents[axis] = max(
-                        half_extents[axis], far_dist - hit
-                    )
-
-        for axis in range(3):
-            other_axes = [i for i in range(3) if i != axis]
-            for offset in [-20.0, 0.0, 20.0]:
-                for sign in [1.0, -1.0]:
-                    direction = np.zeros(3)
-                    direction[axis] = -sign
-                    origin = center.copy()
-                    origin[axis] += sign * far_dist
-                    origin[other_axes[0]] += offset
-                    hit = self._mj_ray_cast(origin, direction)
-                    if 0 < hit < far_dist:
-                        half_extents[axis] = max(
-                            half_extents[axis], far_dist - hit
-                        )
-
-        extents = half_extents * 2.0
-        for axis in range(3):
-            if extents[axis] < 1.0:
-                extents[axis] = 100.0
-        return extents
-
     def _multi_probe_ray_cast(
         self, pos, forward, rot,
         max_dist=10.0, surface_step=3.0,
@@ -1616,22 +1218,8 @@ class MuJoCoEnvAdapter:
             return best_dist, best_direction
         return -1.0, forward
 
-    def pose_mj_to_cad(self, pose_mj: np.ndarray) -> np.ndarray:
-        """Convert 6D pose from MuJoCo frame to CAD frame."""
-        if not self._has_cad:
-            return pose_mj.copy()
-
-        pos_cad = self._pos_mj_mm_to_cad_mm(pose_mj[:3])
-        mj_rot = Rot.from_euler("xyz", pose_mj[3:], degrees=True)
-        fwd_mj = mj_rot.apply([0, 0, -1])
-        fwd_cad = self._dir_mj_to_cad(fwd_mj)
-        d = fwd_cad / (np.linalg.norm(fwd_cad) + 1e-12)
-        r, _ = Rot.align_vectors([d], [[0, 0, -1]])
-        euler_cad = r.as_euler("xyz", degrees=True)
-        return np.concatenate([pos_cad, euler_cad])
-
     # ═══════════════════════════════════════════════════
-    # Other actions (unchanged)
+    # Other actions
     # ═══════════════════════════════════════════════════
 
     def _do_move_forward(self, step_mm: float):
@@ -1813,7 +1401,7 @@ class MuJoCoEnvAdapter:
         return False
 
     # ═══════════════════════════════════════════════════
-    # Debug / Rendering (unchanged)
+    # Debug / Rendering
     # ═══════════════════════════════════════════════════
 
     def render_episode_frame(
@@ -2066,159 +1654,6 @@ class MuJoCoEnvAdapter:
                 (256, 256), Image.NEAREST
             ).save(filepath.replace(".png", "_depth.png"))
 
-    def save_mujoco_scene(
-        self, filepath: str,
-        agent_pos_cad_mm: np.ndarray,
-        goal_pos_cad_mm: np.ndarray,
-        trail_positions_mj_mm: list = None,
-    ):
-        """Render MuJoCo scene with agent/goal/trail at 256x256."""
-        mj_forward(self._sim.model, self._sim.data)
-
-        if self._scene_renderer is None:
-            self._scene_renderer = mujoco.Renderer(
-                self._sim.model,
-                height=self._scene_res[1],
-                width=self._scene_res[0],
-            )
-
-        agent_m = np.array(self._embodiment.position, dtype=float)
-        goal_m = (
-            self._current_goal[:3] / MM_PER_M
-            if self._current_goal is not None
-            else None
-        )
-
-        max_ext = float(max(self._mj_extents_mm)) / MM_PER_M
-        sphere_size = max_ext * 0.03
-        trail_size = sphere_size * 0.25
-
-        if goal_m is not None:
-            midpoint = (agent_m + goal_m) / 2
-        else:
-            midpoint = agent_m
-
-        cam_dist = max_ext * 1.3
-        to_agent = agent_m.copy()
-        to_agent[2] = 0
-        ta_len = np.linalg.norm(to_agent)
-        azimuth = (
-            np.degrees(np.arctan2(to_agent[1], to_agent[0]))
-            if ta_len > 1e-5 else 135
-        )
-
-        camera = mujoco.MjvCamera()
-        camera.type = mujoco.mjtCamera.mjCAMERA_FREE
-        camera.lookat[:] = midpoint
-        camera.distance = cam_dist
-        camera.azimuth = azimuth + 90
-        camera.elevation = -25
-
-        max_trail = 50
-        scene = mujoco.MjvScene(
-            self._sim.model, maxgeom=max_trail + 50
-        )
-        mujoco.mjv_updateScene(
-            self._sim.model, self._sim.data,
-            mujoco.MjvOption(), None,
-            camera, mujoco.mjtCatBit.mjCAT_ALL, scene,
-        )
-
-        if trail_positions_mj_mm:
-            trail = trail_positions_mj_mm
-            if len(trail) > max_trail:
-                step = len(trail) // max_trail
-                trail = trail[::step]
-            for t_pos_mm in trail:
-                if scene.ngeom >= scene.maxgeom:
-                    break
-                t_m = np.array(t_pos_mm[:3], dtype=float) / MM_PER_M
-                mujoco.mjv_initGeom(
-                    scene.geoms[scene.ngeom],
-                    mujoco.mjtGeom.mjGEOM_SPHERE,
-                    [trail_size, 0, 0], t_m,
-                    np.eye(3).flatten(),
-                    [1.0, 0.65, 0.0, 0.8],
-                )
-                scene.ngeom += 1
-
-        if scene.ngeom < scene.maxgeom:
-            mujoco.mjv_initGeom(
-                scene.geoms[scene.ngeom],
-                mujoco.mjtGeom.mjGEOM_SPHERE,
-                [sphere_size, 0, 0], agent_m,
-                np.eye(3).flatten(),
-                [0.2, 0.2, 1.0, 1.0],
-            )
-            scene.ngeom += 1
-
-        if goal_m is not None and scene.ngeom < scene.maxgeom:
-            mujoco.mjv_initGeom(
-                scene.geoms[scene.ngeom],
-                mujoco.mjtGeom.mjGEOM_SPHERE,
-                [sphere_size * 1.3, 0, 0], goal_m,
-                np.eye(3).flatten(),
-                [0.2, 1.0, 0.2, 1.0],
-            )
-            scene.ngeom += 1
-
-        if scene.ngeom < scene.maxgeom:
-            w, x, y, z = self._embodiment.rotation
-            rot = Rot.from_quat([x, y, z, w])
-            fwd = rot.apply([0, 0, -1])
-            gaze_end = agent_m + fwd * sphere_size * 5
-            midpt = (agent_m + gaze_end) / 2
-            d = gaze_end - agent_m
-            length = float(np.linalg.norm(d))
-            if length > 1e-8:
-                d /= length
-                za = np.array([0, 0, 1.0])
-                v = np.cross(za, d)
-                c = float(np.dot(za, d))
-                if abs(c + 1) < 1e-6:
-                    rm = np.diag([-1.0, -1.0, 1.0])
-                elif np.linalg.norm(v) < 1e-8:
-                    rm = np.eye(3)
-                else:
-                    vx = np.array([
-                        [0, -v[2], v[1]],
-                        [v[2], 0, -v[0]],
-                        [-v[1], v[0], 0],
-                    ])
-                    rm = np.eye(3) + vx + vx @ vx / (1 + c)
-                mujoco.mjv_initGeom(
-                    scene.geoms[scene.ngeom],
-                    mujoco.mjtGeom.mjGEOM_CAPSULE,
-                    [sphere_size * 0.15, length / 2, 0],
-                    midpt, rm.flatten(),
-                    [1.0, 0.0, 0.0, 1.0],
-                )
-                scene.ngeom += 1
-
-        w, h = self._scene_res
-        mujoco.mjr_render(
-            mujoco.MjrRect(0, 0, w, h),
-            scene, self._scene_renderer._mjr_context,
-        )
-        rgb = np.empty((h, w, 3), dtype=np.uint8)
-        mujoco.mjr_readPixels(
-            rgb, None,
-            mujoco.MjrRect(0, 0, w, h),
-            self._scene_renderer._mjr_context,
-        )
-        rgb = np.flipud(rgb)
-
-        from PIL import Image as _Img, ImageDraw as _Draw
-        img = _Img.fromarray(rgb)
-        draw = _Draw.Draw(img)
-        dist = float(np.linalg.norm(
-            agent_pos_cad_mm - goal_pos_cad_mm
-        ))
-        draw.text((10, 10), f"dist={dist:.1f}mm", fill="white")
-
-        Path(filepath).parent.mkdir(parents=True, exist_ok=True)
-        img.save(filepath)
-
     def close(self):
         if self._scene_renderer is not None:
             try:
@@ -2226,9 +1661,6 @@ class MuJoCoEnvAdapter:
             except Exception:
                 pass
             self._scene_renderer = None
-        if self._owns_sim and self._sim is not None:
-            self._sim.close()
-            self._sim = None
 
     def __enter__(self):
         return self

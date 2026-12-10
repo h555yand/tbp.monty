@@ -73,13 +73,6 @@ class RLPolicySelector(MotorPolicySelector):
             self._look_at_goal.fixme_provide_motor_system(motor_system)
         self._default.fixme_provide_motor_system(motor_system)
 
-    def fixme_provide_motor_system_old(
-        self, motor_system: ExperimentMotorSystem
-    ) -> None:
-        self._rl_goal.fixme_provide_motor_system(motor_system)
-        self._look_at_goal.fixme_provide_motor_system(motor_system)
-        self._default.fixme_provide_motor_system(motor_system)
-
     def reset(self):
         self._rl_goal.reset()
         if self._look_at_goal is not None:
@@ -165,15 +158,4 @@ class RLPolicySelector(MotorPolicySelector):
     ) -> None:
         self._selected_policies.append(policy)
         self._selected_goals.append(goal)
-    
-    def _extract_object_name(self, goal: Goal) -> str:
-        """Extract object name from goal metadata (fallback)."""
-        try:
-            mf = goal.morphological_features
-            if mf:
-                for key in ("object_name", "most_likely_object"):
-                    if key in mf:
-                        return str(mf[key])
-        except (AttributeError, TypeError):
-            pass
-        return ""
+

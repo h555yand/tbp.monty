@@ -76,7 +76,6 @@ class RLGoalPolicy(MotorPolicy):
         self._last_observe_normal: Optional[np.ndarray] = None
         self._last_observe_k1: Optional[float] = None
         self._stuck_counter: int = 0
-        self._mujoco_data_path = rl_config.get("mujoco_data_path", "")
         self._last_loaded_object = ""
 
         # Logging
