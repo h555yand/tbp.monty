@@ -8,23 +8,37 @@ Run:
 """
 import os
 import csv
-import json
 import shutil
 import logging
 from pathlib import Path
 from datetime import datetime
 import numpy as np
-from scipy.spatial.transform import Rotation as Rot
 from collections import defaultdict
+from omegaconf import OmegaConf
+import hydra
+from hydra.core.global_hydra import GlobalHydra
 
-os.environ["MONTY_DATA"] = os.path.expanduser("~/tbp/data")
-os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
+def _load_benchmark_cfg_early():
+    """Load YAML config before importing mujoco/qt/monty modules."""
+    cfg_path = Path(__file__).parent / "conf" / "benchmark_rl_vs_baseline.yaml"
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"Missing benchmark config: {cfg_path}")
+    return OmegaConf.load(cfg_path)
+
+BENCH_CFG = _load_benchmark_cfg_early()
+
+# Set env vars early (do not override user-provided env)
+if BENCH_CFG.get("env") is not None:
+    if BENCH_CFG.env.get("monty_data"):
+        os.environ.setdefault("MONTY_DATA", os.path.expanduser(BENCH_CFG.env.monty_data))
+    if BENCH_CFG.env.get("qt_qpa_platform"):
+        os.environ.setdefault("QT_QPA_PLATFORM", str(BENCH_CFG.env.qt_qpa_platform))
+
 
 from tbp.monty.frameworks.run_env import setup_env
 setup_env()
 
-import hydra
-from hydra.core.global_hydra import GlobalHydra
 import tbp.monty
 from tbp.monty.hydra import instantiate_experiment
 
@@ -44,86 +58,46 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # ═══ Paths ═══
-MONTY_CONF = os.path.join(os.path.dirname(tbp.monty.__file__), "conf")
-PRETRAINED = os.path.expanduser(
-    "~/tbp/results/monty/projects/surf_agent_1lm_2obj_train_mujoco_rl/pretrained"
-)
+MONTY_PKG_ROOT = Path(os.path.dirname(tbp.monty.__file__))
 
-RESULTS_DIR = Path(os.path.expanduser(
-    "~/tbp/results/monty/projects/rl_benchmark"
-)) / datetime.now().strftime("%Y%m%d_%H%M%S")
+MONTY_CONF = str(MONTY_PKG_ROOT / BENCH_CFG.paths.monty_conf_rel)
 
-EVAL_OUTPUT = Path(os.path.expanduser(
-    "~/tbp/results/monty/projects/surf_agent_2obj_eval_mujoco"
-))
+PRETRAINED = os.path.expanduser(BENCH_CFG.paths.pretrained)
 
-LOG_DIR = Path(os.path.expanduser(
-    "~/tbp/results/monty/projects"
-))
+RESULTS_DIR = Path(os.path.expanduser(BENCH_CFG.paths.results_root)) / datetime.now().strftime("%Y%m%d_%H%M%S")
+LOG_DIR = Path(os.path.expanduser(BENCH_CFG.paths.log_dir))
 
-Q_STORE, SAC_DIR, ADAPT_Q_DIR, ADAPT_SAC_DIR = load_best_models()
+# RL models
+models_cfg = BENCH_CFG.models
+if models_cfg.use_model_downloader:
+    # Optional overrides (can be null)
+    models_dir = models_cfg.get("models_dir")
+    adapt_dir = os.path.expanduser(models_cfg.get("adapt_dir")) if models_cfg.get("adapt_dir") else None
+    url = models_cfg.get("url")
+
+    kwargs = {}
+    if models_dir:
+        kwargs["models_dir"] = Path(os.path.expanduser(models_dir))
+    if adapt_dir:
+        kwargs["adapt_dir"] = Path(adapt_dir)
+    if url:
+        kwargs["url"] = url
+
+    Q_STORE, SAC_DIR, ADAPT_Q_DIR, ADAPT_SAC_DIR = load_best_models(**kwargs)
+else:
+    raise RuntimeError("models.use_model_downloader=false is not implemented yet (provide local paths).")
 
 # ═══ Shared experiment config ═══
-EXPERIMENT_OVERRIDES = [
-    "experiment=tutorial/surf_agent_2obj_eval_mujoco",
-    f"experiment.config.model_name_or_path={PRETRAINED}",
-    "experiment.config.show_sensor_output=false",
-    "experiment.config.eval_env_interface_args.object_names=[master_chef_can, cracker_box]",
-    #"experiment.config.eval_env_interface_args.object_names=[mug, bowl]", 
-    "experiment.config.n_eval_epochs=5",
-    "experiment.config.max_eval_steps=50",
-]
+EXPERIMENT_OVERRIDES = list(BENCH_CFG.experiment.overrides)
+# Inject pretrained path as override (so it is visible in overrides list)
+EXPERIMENT_OVERRIDES.insert(1, f"experiment.config.model_name_or_path={PRETRAINED}")
 
 # ═══ RL config (shared between rl_no_de and rl_de5) ═══
-RL_CONFIG_BASE = {
-    "state_dim": 28,
-    "num_actions": 24,
-    "surface_step": 3.0,
-    "free_step": 8.0,
-    "free_step_small": 2.0,
-    "free_step_backward": 2.0,
-    "rotation_step": 5.0,
-    "rotation_step_big": 15.0,
-    "gamma": 0.95,
-    "alpha": 0.1,
-    "epsilon_start": 0.05,
-    "epsilon_min": 0.02,
-    "epsilon_decay": 0.999,
-    "goal_threshold": 4.0,
-    "max_steps_per_goal": 500,
-    "max_sensor_range": 100.0,
-    "min_valid_depth": 0.5,
-    "normal_flip_threshold": -0.5,
-    "reward_progress": 3.0,
-    "reward_goal_reached": 30.0,
-    "reward_step_penalty": -0.2,
-    "reward_surface_violation": -12.0,
-    "reward_timeout": -12.0,
-    "reward_drifted_away": -3.0,
-    "reward_near_goal_on_surface": 0.5,
-    "detour_alignment_threshold": -0.3,
-    "detour_negative_progress_clip_steps": 2.0,
-    "stuck_threshold": 0.05,
-    "k_neighbors": 7,
-    "max_points": 500000,
-    "insert_threshold": 0.50,
-    "warmup_episodes": 0,
-    "mode": "adaptive",
-    "eval_epsilon": 0.02,
-    "strategic_eval_epsilon": 0.02,
-    "force_heuristic": False, 
-    "save_every_n_episodes": 10,
-    "adapt_q_dir": ADAPT_Q_DIR,
-    "adapt_sac_dir": ADAPT_SAC_DIR,
-}
-
-MODES = {
-    #"baseline": {"description": "Standard Monty with JumpToGoal"},
-    "rl_de5":   {"description": "RL Navigation + directed exploration", "observe_every_n_steps": 5},
-}
+RL_CONFIG_BASE = OmegaConf.to_container(BENCH_CFG.rl_config, resolve=True)
+MODES = OmegaConf.to_container(BENCH_CFG.modes, resolve=True)
 
 
-def setup_rl_motor_system(experiment, observe_every_n_steps):
+def setup_rl_motor_system(experiment, observe_every_n_steps, visualise):
     """Replace motor system with RLPolicySelector."""
 
     adapter = MuJoCoEnvAdapter(
@@ -134,6 +108,9 @@ def setup_rl_motor_system(experiment, observe_every_n_steps):
 
     rl_config = {**RL_CONFIG_BASE, "observe_every_n_steps": observe_every_n_steps}
 
+    rl_config["adapt_q_dir"] = rl_config.get("adapt_q_dir") or ADAPT_Q_DIR
+    rl_config["adapt_sac_dir"] = rl_config.get("adapt_sac_dir") or ADAPT_SAC_DIR
+
     rl_policy = RLGoalPolicy(
         agent_id=AgentID("agent_id_0"),
         sensor_id=SensorID("view_finder"),
@@ -142,8 +119,8 @@ def setup_rl_motor_system(experiment, observe_every_n_steps):
         mujoco_adapter=adapter,
         mesh_path=None,
         max_nav_steps=500,
-        enable_online_learning=True,
-        log_dir=LOG_DIR
+        log_dir=LOG_DIR,
+        visualise=visualise,
     )
     rl_policy.set_experiment_ref(experiment)
 
@@ -156,9 +133,7 @@ def setup_rl_motor_system(experiment, observe_every_n_steps):
     # Load SAC
     if os.path.exists(os.path.join(SAC_DIR, "sac_actor.pt")):
         num_types = len(ExperienceExtractor.get_type_names())
-        sac_trainer = PSACTrainer(
-            state_dim=rl_config["state_dim"], num_types=num_types,
-        )
+        sac_trainer = PSACTrainer(num_types=num_types,)
         sac_trainer.load(SAC_DIR)
         if rl_policy._manager is not None:
             rl_policy._manager.sac_trainer = sac_trainer
@@ -193,19 +168,18 @@ def run_experiment(mode_name):
 
     experiment = instantiate_experiment(config.experiment)
     experiment.__enter__()
-
-    # ═══ DEBUG ═══
+    logger.info("Hydra overrides: %s", EXPERIMENT_OVERRIDES)
     try:
         iface = experiment.env_interface
-        print(f"DEBUG env_interface type: {type(iface)}")
-        print(f"DEBUG object_names: {iface._object_names}")
-    except AttributeError:
-        for attr in dir(iface):
-            if 'object' in attr.lower():
-                print(f"  {attr} = {getattr(iface, attr)}")
+        logger.info("EnvInterface: %s", type(iface))
+        logger.info("Object names: %s", getattr(iface, "_object_names", None))
+    except Exception:
+        pass
+
+    logger.info("MotorSystem selector (initial): %s", type(experiment.model.motor_system._policy_selector))
 
     lm = experiment.model.learning_modules[0]
-    print(f"DEBUG LM memory: {lm.get_all_known_object_ids()}")
+    logger.info(f"LM memory: {lm.get_all_known_object_ids()}")
 
     adapter = None
     try:
@@ -215,9 +189,12 @@ def run_experiment(mode_name):
             if rl_log_src.exists():
                 shutil.rmtree(rl_log_src)
                 logger.info("Cleaned old RL logs: %s", rl_log_src)
+
+            visualise = BENCH_CFG.get("logging", {}).get("visualise", None)
             adapter = setup_rl_motor_system(
-                experiment, mode["observe_every_n_steps"],
+                experiment, mode["observe_every_n_steps"], visualise
             )
+            logger.info("MotorSystem selector (after RL injection): %s", type(experiment.model.motor_system._policy_selector))
 
         # ═══ Collect metrics after each episode ═══
         episode_results = []

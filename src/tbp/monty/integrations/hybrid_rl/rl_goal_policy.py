@@ -57,6 +57,7 @@ class RLGoalPolicy(MotorPolicy):
         max_nav_steps: int = 200,
         enable_online_learning: bool = True,
         log_dir: Path = None,
+        visualise: str | None = None
     ):
         self._agent_id = agent_id
         self._sensor_id = sensor_id
@@ -106,8 +107,6 @@ class RLGoalPolicy(MotorPolicy):
         # 5 = every 5th step (balanced)
         # 10 = every 10th step (fast)
 
-        self._bridge = MontyRLBridge(agent_id, rl_config, mujoco_adapter)
-
         # Priority: adapt checkpoint > base model
         adapt_config = {**rl_config, "mode": "adaptive"}
         if os.path.exists(os.path.join(self._adapt_q_dir, "config.json")):
@@ -129,6 +128,11 @@ class RLGoalPolicy(MotorPolicy):
                 config=adapt_config,
             )
         self._controller.mode = "adaptive"
+
+        # config from loaded model
+        rl_config = self._controller.config
+
+        self._bridge = MontyRLBridge(agent_id, rl_config, mujoco_adapter)
 
         self._manager: Optional[AdaptiveTrainingManager] = None
         if enable_online_learning:
@@ -153,7 +157,6 @@ class RLGoalPolicy(MotorPolicy):
             if os.path.exists(adapt_sac_actor):
                 num_types = len(ExperienceExtractor.get_type_names())
                 sac_trainer = PSACTrainer(
-                    state_dim=rl_config["state_dim"],
                     num_types=num_types,
                 )
                 sac_trainer.load(self._adapt_sac_dir)
@@ -177,7 +180,7 @@ class RLGoalPolicy(MotorPolicy):
                 stage="monty_integration",
                 max_per_type_per_level=10,
                 num_levels=3,
-                visualize_mode="video",
+                visualize_mode=str(visualise),
             )
         except Exception:
             pass

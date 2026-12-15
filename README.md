@@ -9,7 +9,7 @@
 [![](https://github.com/thousandbrainsproject/tbp.monty/actions/workflows/monty.yml/badge.svg)](https://github.com/thousandbrainsproject/tbp.monty/actions/workflows/monty.yml)
 
 This is the fork from original tbp.monty that uses [hybrid RL library](https://github.com/h555yand/hybrid_rl/tree/monty) as an external module to focus on benefits of replacing teleportation with realistic navigation using reinforcement learning. 
-Please find all relatated information in the separate file [README_hybrid_rl.md](./README_hybrid_rl.md)
+Please find all relatated information in the separate file [how-monty-works/rl rl.md](docs/how-monty-works/rl.md)
 
 This repository contains the first implementation of a **sensorimotor learning system** from the **Thousand Brains Project**. We lovingly call it **Monty** after Vernon Mountcastle, who proposed cortical columns as a repeating functional unit across the neocortex.
 

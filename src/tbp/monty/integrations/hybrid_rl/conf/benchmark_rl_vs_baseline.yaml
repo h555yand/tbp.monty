@@ -1,0 +1,49 @@
+# Benchmark config for JumpToGoal (baseline) vs Hybrid-RL navigation.
+# Used by: src/tbp/monty/integrations/hybrid_rl/benchmark_rl_vs_baseline.py
+
+env:
+  monty_data: "~/tbp/data"
+  qt_qpa_platform: "offscreen"
+
+paths:
+  monty_conf_rel: "conf"   # relative to tbp.monty package root
+  pretrained: "~/tbp/results/monty/projects/surf_agent_1lm_2obj_train_mujoco_rl/pretrained"
+  results_root: "~/tbp/results/monty/projects/rl_benchmark"
+  log_dir: "~/tbp/results/monty/projects"
+
+# load_best_models() will download/resolve these automatically.
+# We keep these fields in config so it's explicit in docs/logs.
+models:
+  use_model_downloader: true
+  url: "https://github.com/h555yand/hybrid_rl/releases/download/v0.3.0/models_v0.3.0.zip"
+  models_dir: null   # null = use DEFAULT_MODELS_DIR from model_downloader.py
+  adapt_dir: "~/tbp/results/monty/projects/hybrid_rl_adapt"
+
+# Hydra overrides used to instantiate the underlying Monty evaluation experiment.
+experiment:
+  overrides:
+    - "experiment=tutorial/surf_agent_2obj_eval_mujoco"
+    - "experiment.config.show_sensor_output=false"
+    - "experiment.config.eval_env_interface_args.object_names=[master_chef_can, cracker_box]"
+    # - "experiment.config.eval_env_interface_args.object_names=[mug, bowl]"
+    - "experiment.config.n_eval_epochs=5"
+    - "experiment.config.max_eval_steps=50"
+
+modes:
+  #baseline:
+  #  description: "Standard Monty with JumpToGoal (teleportation)"
+  rl_de5:
+    description: "RL navigation + directed exploration"
+    observe_every_n_steps: 5
+
+# RL parameters passed into hybrid_rl manager.
+rl_config:
+  force_heuristic: false
+  save_every_n_episodes: 10
+  # Will be filled from models.adapt_* if downloader is used.
+  adapt_q_dir: null
+  adapt_sac_dir: null
+
+logging:
+  # null | text | pictures | video
+  visualise: text
