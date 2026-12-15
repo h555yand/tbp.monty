@@ -37,15 +37,6 @@ The Thousand Brains Project's **Monty** system recognizes objects by accumulatin
 └─────────────────────────────────────────────────────────────┘
 ```
 
-### Integration Components
-
-| Component | Role |
-|-----------|------|
-| **RLPolicySelector** | Routes GSG goals to RL navigation, SM goals to LookAt, no goals to default crawl. Drop-in replacement for DistantPolicySelector |
-| **RLGoalPolicy** | Navigates agent along object surface to GSG target using Q+SAC hybrid controller |
-| **MuJoCoEnvAdapter** | Bridges RL controller with shared MuJoCo simulator via ray-cast surface snapping |
-
-
 ## What changes vs baseline
 
 **Baseline Monty** uses `JumpToGoal`.  
@@ -81,9 +72,8 @@ Main components:
   Exposes the geometric signals needed by `hybrid_rl`.
 
 Model auto-download:
-
 - `model_downloader.py`  
-  Downloads base models. It also supports “adapt” checkpoints.
+  Downloads base pretrained models for Q, SAC. It also supports “adapt” checkpoints.
 
 ## Configuration
 
@@ -307,12 +297,6 @@ The Learning Module processes these observations in the same way as goal observa
 #### 1) Objects (the evaluated pair)
 Edit the Hydra override in the YAML:
 
-```yaml
-experiment:
-  overrides:
-    - "experiment.config.eval_env_interface_args.object_names=[master_chef_can, cracker_box]"
-```
-
 Example for hollow objects:
 
 ```yaml
@@ -350,25 +334,25 @@ In the YAML:
 
 ```yaml
 rl_config:
-  force_heuristic: true
+  force_heuristic: false
 ```
 
-What it does:
+By default arbitrator chooses between Q-learning, SAC and heuristics as a fallback. it uses pretrained models for Q and SAC, which were trained on trimesh objects: cube, sphere, cylinder, vase.
 
+If you set `force_heuristic: true` it does:
 - The Hybrid RL controller still runs inside Monty.
 - But the arbitrator always selects the **heuristic** action source.
 - Learned parts (Q-store, SAC) are not used for action choice.
 
-Why it is useful:
+Where it can be useful:
 
 1) **No dependency on trained models**  
    Results do not depend on Q-store or SAC quality.  
    This is useful if model files change, or if you want a simple baseline.
 
-2) **Stable “medium” performance on new objects**  
-   Adaptive hybrid behavior is not fully active.  
-   But navigation is usually stable at a consistent level.  
-   This helps when you benchmark on objects that were not used for training, and you do not want to adapt or retrain.
+2) **Stable “medium” performance on any objects**  
+   Adaptive hybrid behavior is not fully active, but navigation is usually stable at a consistent level.  
+   This helps if you do not want to adapt or retrain.
 
 3) **Good enough to test “teleport → navigation”**  
    If your main goal is to test system-level effects (more steps, fewer goals, different evidence flow), heuristic-only navigation can be sufficient.
@@ -459,6 +443,7 @@ We count this RL navigation as success if it took <200 navigation steps (heurist
 
 We compare Monty recognition with teleportation against Monty with adaptive navigation and directed exploration.  
 We run 10 episodes per configuration on two YCB object pairs: a closed pair (master_chef_can vs cracker_box) and a hollow pair (mug vs bowl).
+We use pretrained Q and SAC models, which were trained on trimesh objects: cube, sphere, cylinder, vase. We set `force_heuristic: false`.
 
 | Configuration | Accuracy | Match Steps | Total Steps | Goals | Evidence |
 |---|---:|---:|---:|---:|---:|
