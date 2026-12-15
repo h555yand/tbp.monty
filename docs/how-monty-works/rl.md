@@ -337,7 +337,7 @@ rl_config:
   force_heuristic: false
 ```
 
-By default arbitrator chooses between Q-learning, SAC and heuristics as a fallback. it uses pretrained models for Q and SAC, which were trained on trimesh objects: cube, sphere, cylinder, vase.
+By default arbitrator chooses between Q-learning, SAC and heuristics as a fallback. It uses pretrained models for Q and SAC, which were trained on trimesh objects: cube, sphere, cylinder, vase.
 
 If you set `force_heuristic: true` it does:
 - The Hybrid RL controller still runs inside Monty.
