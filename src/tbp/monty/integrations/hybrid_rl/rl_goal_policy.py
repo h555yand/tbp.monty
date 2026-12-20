@@ -222,7 +222,9 @@ class RLGoalPolicy(MotorPolicy):
         self._last_observe_normal = None
         self._last_observe_k1 = None
         self._stuck_counter = 0
-        # ═══ NEW: Ensure GSG is re-enabled on reset ═══
+        self._last_valid_pos = None
+        self._last_valid_euler = None
+        # ═══ Ensure GSG is re-enabled on reset ═══
         self._set_gsg_navigation_active(False)
 
     def state_dict(self):
@@ -404,6 +406,15 @@ class RLGoalPolicy(MotorPolicy):
                     start_sensor.get("on_object", False),
                 )
                 
+        # ═══ Track last valid on-surface position ═══
+        if start_sensor.get("on_object", False) and start_sensor.get("depth", 100) < 15:
+            self._last_valid_pos = start_pos_mm.copy()
+            self._last_valid_euler = self._bridge._adapter._get_euler_deg().copy()
+        else:
+            # Snap failed — fallback will be start position
+            self._last_valid_pos = None
+            self._last_valid_euler = None
+
         # ═══ 6) Snap goal to surface ═══
         goal_pos = goal_pose_mm[:3].copy()
 
@@ -538,6 +549,13 @@ class RLGoalPolicy(MotorPolicy):
             post_sensor_data = self._bridge.execute_continuous_action(
                 action_type, action_params,
             )
+            # ═══ Track last valid on-surface position ═══
+            post_sensor_check = self._bridge._adapter.get_sensor_data()
+            if (post_sensor_check.get("on_object", False)
+                    and post_sensor_check.get("depth", 100) < 15
+                    and not post_sensor_check.get("passed_through", False)):
+                self._last_valid_pos = self._bridge._adapter._get_pos_mj_mm().copy()
+                self._last_valid_euler = self._bridge._adapter._get_euler_deg().copy()
 
             # Per-step logging
             type_names = ExperienceExtractor.get_type_names()
@@ -586,6 +604,13 @@ class RLGoalPolicy(MotorPolicy):
             post_sensor_data = self._bridge.execute_discrete_action(
                 action_idx, self._controller.action_space,
             )
+            # ═══ Track last valid on-surface position ═══
+            post_sensor_check = self._bridge._adapter.get_sensor_data()
+            if (post_sensor_check.get("on_object", False)
+                    and post_sensor_check.get("depth", 100) < 15
+                    and not post_sensor_check.get("passed_through", False)):
+                self._last_valid_pos = self._bridge._adapter._get_pos_mj_mm().copy()
+                self._last_valid_euler = self._bridge._adapter._get_euler_deg().copy()
 
         if self._nav_steps >= self._max_nav_steps:
             if self._controller.is_active:
@@ -773,9 +798,10 @@ class RLGoalPolicy(MotorPolicy):
         self._prev_goals_reached = current_goals
 
         if monty_reason is not None:
-            if self._nav_steps < 200:
+            termination = termination + " _monty_ " + monty_reason
+            if monty_reason == "correct":
                 success = True
-
+            
         if self._manager:
             transitions = self._controller._episode_transitions.copy()
             self._manager.on_episode_complete(
@@ -892,14 +918,9 @@ class RLGoalPolicy(MotorPolicy):
             json.dump(self._episode_log, f, indent=2)
 
         # Visualizer (single source of truth for actions.txt)
-        if self._visualizer is not None and self._current_goal is not None:
+        if self._visualizer is not None:
             try:
-                viz_result = {
-                    "goal_reached": "success",
-                    "timeout": "timeout",
-                    "collision": "collision",
-                    "unknown": "unknown",
-                }.get(termination, "timeout")
+                viz_result = termination
 
                 self._visualizer.save_episode(
                     env=self._bridge._adapter,
@@ -920,9 +941,9 @@ class RLGoalPolicy(MotorPolicy):
                 logger.warning("Visualizer failed: %s", e, exc_info=True)
 
         # ═══ Return agent to Monty position ═══
-        if success:
+        if success and termination == "goal_reached":
             # Success: move agent to Monty goal position (30mm from surface)
-            if self._monty_goal_pose_mm is not None: 
+            if self._monty_goal_pose_mm is not None:
                 final_pos_mm = self._monty_goal_pose_mm[:3]
                 final_euler = self._monty_goal_pose_mm[3:6]
                 observe = True
@@ -931,37 +952,53 @@ class RLGoalPolicy(MotorPolicy):
                 final_euler = self._monty_start_euler
                 observe = False
         else:
-            # Failure: agent is still on surface at some point.
-            # Instead of returning to start silently, observe at current
-            # position — it's still a valid surface observation.
+            # Failure (timeout / collision / monty early termination).
+            # Try positions in priority order:
+            #   1. Current position (if valid on-surface)
+            #   2. Last known valid position (tracked during navigation)
+            #   3. Start position (safe fallback, no observation)
+
+            observe = False
+            final_pos_mm = self._monty_start_pos_mm
+            final_euler = self._monty_start_euler
+            fallback_source = "start"
+
+            # Priority 1: current position
             current_pos = self._bridge._adapter._get_pos_mj_mm()
             current_euler = self._bridge._adapter._get_euler_deg()
             current_sensor = self._bridge._adapter.get_sensor_data()
 
-            if current_sensor.get("on_object", False) and current_sensor.get("depth", 100) < 15:
-                # Agent is on surface — lift and observe here
-                rot_mat = Rot.from_euler("xyz", current_euler, degrees=True)
-                backward = -rot_mat.apply([0, 0, -1])
-                lifted_pos = current_pos + backward * 23.0
-
-                final_pos_mm = lifted_pos
+            if (current_sensor.get("on_object", False)
+                    and current_sensor.get("depth", 100) < 15):
+                final_pos_mm = current_pos
                 final_euler = current_euler
                 observe = True
+                fallback_source = "current"
+
+            # Priority 2: last valid on-surface position
+            elif self._last_valid_pos is not None:
+                final_pos_mm = self._last_valid_pos
+                final_euler = self._last_valid_euler
+                observe = True
+                fallback_source = "last_valid"
+
+            # Lift 23mm backward for Monty observation
+            if observe:
+                rot_mat = Rot.from_euler("xyz", final_euler, degrees=True)
+                backward = -rot_mat.apply([0, 0, -1])
+                lifted_pos = final_pos_mm + backward * 23.0
 
                 logger.info(
-                    "RLGoalPolicy: failed navigation, observing at "
-                    "current pos=[%.1f,%.1f,%.1f] (depth=%.1f)",
-                    *current_pos, current_sensor.get("depth", -1),
+                    "RLGoalPolicy: %s, observing from %s "
+                    "pos=[%.1f,%.1f,%.1f]",
+                    termination, fallback_source, *final_pos_mm,
                 )
+                final_pos_mm = lifted_pos
             else:
-                # Agent is off surface — return to start, no observation
-                final_pos_mm = self._monty_start_pos_mm
-                final_euler = self._monty_start_euler
-                observe = False
-
                 logger.info(
-                    "RLGoalPolicy: failed navigation, off surface, "
+                    "RLGoalPolicy: %s, no valid surface position, "
                     "returning to start",
+                    termination,
                 )
 
         rot = Rot.from_euler("xyz", final_euler, degrees=True)

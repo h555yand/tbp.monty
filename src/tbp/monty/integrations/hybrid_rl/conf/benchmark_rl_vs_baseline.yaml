@@ -46,4 +46,4 @@ rl_config:
 
 logging:
   # null | text | pictures | video
-  visualise: text
+  visualise: video
