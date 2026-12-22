@@ -52,7 +52,7 @@ class RLGoalPolicy(MotorPolicy):
         sensor_id: SensorID,
         model_path: str,
         rl_config: Dict[str, Any],
-        mujoco_adapter: MuJoCoEnvAdapter,
+        mujoco_adapter: Optional["MuJoCoEnvAdapter"] = None,
         mesh_path: Optional[str] = None,
         max_nav_steps: int = 200,
         enable_online_learning: bool = True,
@@ -71,27 +71,54 @@ class RLGoalPolicy(MotorPolicy):
         self._prev_goals_reached: int = 0
         self._monty_goal_pose_mm: Optional[np.ndarray] = None
         self._rl_goal_pose_mm: Optional[np.ndarray] = None
-        # Directed exploration state
         self._last_observe_pos: Optional[np.ndarray] = None
         self._last_observe_step: int = 0
         self._last_observe_normal: Optional[np.ndarray] = None
         self._last_observe_k1: Optional[float] = None
         self._stuck_counter: int = 0
         self._last_loaded_object = ""
+        self._last_valid_pos: Optional[np.ndarray] = None
+        self._last_valid_euler: Optional[np.ndarray] = None
 
-        # Logging
-        self._log_dir = log_dir / "monty_integration_logs"
-        # Очищаем директорию, если она существует
+        # ═══ Resolve model path (download if needed) ═══
+        if not model_path:
+            from tbp.monty.integrations.hybrid_rl.model_downloader import (
+                ensure_models,
+            )
+            model_path, _ = ensure_models()
+            logger.info("Auto-resolved model_path: %s", model_path)
+
+        self._controller_path = model_path
+
+        # ═══ Logging ═══
+        if log_dir is not None:
+            self._log_dir = Path(log_dir) / "monty_integration_logs"
+        else:
+            self._log_dir = Path(os.path.expanduser(
+                "~/tbp/results/monty/projects"
+            )) / "monty_integration_logs"
         if self._log_dir.exists() and self._log_dir.is_dir():
             shutil.rmtree(self._log_dir)
         self._log_dir.mkdir(parents=True, exist_ok=True)
         self._episode_log: list[dict] = []
-        # Adapt checkpoint (online learning, never overwrites base models)
+
         self._save_every_n_episodes: int = rl_config.get(
             "save_every_n_episodes", 50
         )
+
+        # ═══ Resolve adapt paths ═══
         self._adapt_q_dir = rl_config.get("adapt_q_dir", "")
         self._adapt_sac_dir = rl_config.get("adapt_sac_dir", "")
+        if not self._adapt_q_dir or not self._adapt_sac_dir:
+            from tbp.monty.integrations.hybrid_rl.model_downloader import (
+                get_adapt_dirs,
+            )
+            aq, as_ = get_adapt_dirs()
+            if not self._adapt_q_dir:
+                self._adapt_q_dir = aq
+            if not self._adapt_sac_dir:
+                self._adapt_sac_dir = as_
+
         self._total_nav_episodes: int = 0
         self._current_poses: list = []
         self._action_explanations: list[str] = []
@@ -101,27 +128,23 @@ class RLGoalPolicy(MotorPolicy):
         self._current_object_name: str = "unknown"
         self._experiment_ref = None
 
-        self._observe_every_n_steps: int = rl_config.get("observe_every_n_steps", 0)
-        # 0 = only final observation (Phase 1 behavior)
-        # 1 = every step (full directed exploration, slowest)
-        # 5 = every 5th step (balanced)
-        # 10 = every 10th step (fast)
+        self._observe_every_n_steps: int = rl_config.get(
+            "observe_every_n_steps", 0
+        )
 
-        # Priority: adapt checkpoint > base model
+        # ═══ Load controller (adapt > base) ═══
         adapt_config = {**rl_config, "mode": "adaptive"}
-        if os.path.exists(os.path.join(self._adapt_q_dir, "config.json")):
-            logger.info(
-                "Loading adapt Q-store from %s", self._adapt_q_dir
-            )
+        if self._adapt_q_dir and os.path.exists(
+            os.path.join(self._adapt_q_dir, "config.json")
+        ):
+            logger.info("Loading adapt Q-store from %s", self._adapt_q_dir)
             self._controller = RLGoalApproachController.load(
                 self._adapt_q_dir,
                 agent_id=str(agent_id),
                 config=adapt_config,
             )
         else:
-            logger.info(
-                "No adapt checkpoint, loading base from %s", model_path
-            )
+            logger.info("Loading base Q-store from %s", model_path)
             self._controller = RLGoalApproachController.load(
                 model_path,
                 agent_id=str(agent_id),
@@ -131,67 +154,90 @@ class RLGoalPolicy(MotorPolicy):
 
         # config from loaded model
         rl_config = self._controller.config
+        self._rl_config = rl_config
 
-        self._bridge = MontyRLBridge(agent_id, rl_config, mujoco_adapter)
+        # ═══ Bridge: deferred if no adapter ═══
+        if mujoco_adapter is not None:
+            self._bridge = MontyRLBridge(agent_id, rl_config, mujoco_adapter)
+        else:
+            self._bridge = None
 
+        # ═══ Manager ═══
         self._manager: Optional[AdaptiveTrainingManager] = None
-        if enable_online_learning:
+        if mesh_path:
+            trimesh_env = LightweightEnv(mesh_path)
+        else:
+            trimesh_env = None
 
-            if mesh_path:
-                trimesh_env = LightweightEnv(mesh_path)
-            else:
-                trimesh_env = None
+        self._manager = AdaptiveTrainingManager(
+            controller=self._controller,
+            env=trimesh_env,
+            config=rl_config,
+            runs_dir=str(Path(model_path).parent),
+            mesh_path=mesh_path,
+        )
 
-            self._manager = AdaptiveTrainingManager(
-                controller=self._controller,
-                env=trimesh_env,
-                config=rl_config,
-                runs_dir=str(Path(model_path).parent),
-                mesh_path=mesh_path,
+        # Load SAC: adapt > base
+        from tbp.monty.integrations.hybrid_rl.model_downloader import (
+            ensure_models,
+        )
+        _, base_sac_dir = ensure_models()
+
+        adapt_sac_actor = os.path.join(
+            self._adapt_sac_dir, "sac_actor.pt"
+        )
+        base_sac_actor = os.path.join(base_sac_dir, "sac_actor.pt")
+
+        num_types = len(ExperienceExtractor.get_type_names())
+
+        if os.path.exists(adapt_sac_actor):
+            sac_trainer = PSACTrainer(num_types=num_types)
+            sac_trainer.load(self._adapt_sac_dir)
+            self._manager.sac_trainer = sac_trainer
+            logger.info("Loaded adapt SAC from %s", self._adapt_sac_dir)
+        elif os.path.exists(base_sac_actor):
+            sac_trainer = PSACTrainer(num_types=num_types)
+            sac_trainer.load(base_sac_dir)
+            self._manager.sac_trainer = sac_trainer
+            logger.info("Loaded base SAC from %s", base_sac_dir)
+        else:
+            logger.info("No SAC model found; running without SAC.")
+
+        if not mesh_path:
+            logger.info(
+                "AdaptiveManager: inference-only mode "
+                "(no mesh -> no offline retrain, SAC inference OK)"
             )
 
-            # Load adapt SAC if available
-            adapt_sac_actor = os.path.join(
-                self._adapt_sac_dir, "sac_actor.pt"
-            )
-            if os.path.exists(adapt_sac_actor):
-                num_types = len(ExperienceExtractor.get_type_names())
-                sac_trainer = PSACTrainer(
-                    num_types=num_types,
-                )
-                sac_trainer.load(self._adapt_sac_dir)
-                self._manager.sac_trainer = sac_trainer
-                logger.info(
-                    "Loaded adapt SAC from %s", self._adapt_sac_dir
-                )
-
-            if not mesh_path:
-                logger.info(
-                    "AdaptiveManager: inference-only mode "
-                    "(no mesh -> no offline retrain, SAC inference OK)"
-                )
-
-        # Visualizer
+        # ═══ Visualizer ═══
         self._visualizer = None
-        try:
-            self._visualizer = EpisodeVisualizer(
-                output_dir=self._log_dir,
-                mesh_name="monty_nav",
-                stage="monty_integration",
-                max_per_type_per_level=10,
-                num_levels=3,
-                visualize_mode=str(visualise),
-            )
-        except Exception:
-            pass
+        visualise = rl_config.get("visualise", None) or visualise
+        if visualise:
+            try:
+                self._visualizer = EpisodeVisualizer(
+                    output_dir=self._log_dir,
+                    mesh_name="monty_nav",
+                    stage="monty_integration",
+                    max_per_type_per_level=10,
+                    num_levels=3,
+                    visualize_mode=str(visualise),
+                )
+            except Exception:
+                pass
 
         logger.info(
             "RLGoalPolicy initialized: agent=%s, model=%s, "
-            "max_steps=%d, online_learning=%s",
-            agent_id, model_path, max_nav_steps, enable_online_learning,
+            "max_steps=%d, online_learning=%s, bridge=%s",
+            agent_id, model_path, max_nav_steps,
+            enable_online_learning, self._bridge is not None,
         )
 
     def __call__(self, ctx, observations, state, percept, goal):
+        if self._bridge is None:
+            raise RuntimeError(
+                "RLGoalPolicy: adapter not wired. "
+                "Call set_adapter() before using the policy."
+            )
         if self._nav_active and not self._controller.is_active:
             return self._finish_navigation()
 
@@ -1056,3 +1102,20 @@ class RLGoalPolicy(MotorPolicy):
                     )
         except (AttributeError, TypeError) as e:
             logger.debug("Could not set GSG navigation_active: %s", e)
+
+    def set_adapter(self, adapter: "MuJoCoEnvAdapter") -> None:
+        """Deferred wiring: connect to a live MuJoCo environment.
+
+        Called by ``MontyRLExperiment._wire_rl_adapter`` after the
+        environment is created. Before this call, the policy cannot
+        navigate (``self._bridge`` is None).
+
+        Args:
+            adapter: The MuJoCo environment adapter.
+        """
+        self._bridge = MontyRLBridge(
+            self._agent_id, self._rl_config, adapter
+        )
+        logger.info(
+            "RLGoalPolicy: adapter wired, bridge=%s", self._bridge
+        )

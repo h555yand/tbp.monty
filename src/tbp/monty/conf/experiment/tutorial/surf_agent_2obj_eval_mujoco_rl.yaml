@@ -1,0 +1,72 @@
+# @package _global_
+
+# RL navigation experiment for object recognition.
+#
+# This config runs EVALUATION ONLY (do_train=false).
+# It loads a pretrained Monty model and uses RL navigation
+# instead of teleportation for hypothesis-testing goals.
+#
+# Pretrained model must exist at model_name_or_path.
+# To create it, run the training config first:
+#   python run.py experiment=tutorial/surf_agent_2obj_train_mujoco
+#
+# Usage:
+#   # Closed objects (master_chef_can, cracker_box):
+#   python run.py experiment=tutorial/surf_agent_2obj_eval_mujoco_rl
+#
+#   # Hollow objects (mug, bowl):
+#   python run.py experiment=tutorial/surf_agent_2obj_eval_mujoco_rl \
+#       "experiment.config.eval_env_interface_args.object_names=[mug,bowl]" \
+#       "experiment.config.logging.run_name=surf_agent_2obj_eval_mujoco_rl_hollow"
+#
+#   # Baseline comparison (no RL, standard teleportation):
+#   python run.py experiment=tutorial/surf_agent_2obj_eval_mujoco
+
+defaults:
+  - /monty: evidencegraph_exp1000_emin_t3_tot2500
+  - /monty/motor_system_config: surface_rl_goal
+  - /monty/learning_module: evidence_tutorial_surf_agent_2obj
+  - /monty/sensor_module: camera_tutorial_surf_agent_2obj
+  - /monty/connectivity: 1lm_1sm
+  - /environment: mujoco_ycb_surf_agent
+  - /env_interface: tutorial_eval_2obj_predefined_r3
+  - /env_interface/transform: missing_depthto3d_sensor2_semantic0_clip
+  - /logging: basic_info_monty_runs
+
+experiment:
+  _target_: tbp.monty.integrations.hybrid_rl.rl_experiment.MontyRLExperiment
+  config:
+    # ═══ Mode: eval only (pretrained model required) ═══
+    do_train: false
+    do_eval: true
+
+    # ═══ Objects to evaluate ═══
+    eval_env_interface_args:
+      object_names:
+        - master_chef_can
+        - cracker_box
+
+    # ═══ Step limits ═══
+    show_sensor_output: false
+    max_train_steps: 1000
+    max_eval_steps: 50
+    max_total_steps: 5000
+
+    # ═══ Epochs: each epoch = one pass over all objects ═══
+    n_train_epochs: 0
+    n_eval_epochs: 5
+
+    # ═══ Pretrained Monty model ═══
+    model_name_or_path: ${path.expanduser:"~/tbp/results/monty/projects/surf_agent_1lm_2obj_train_mujoco_rl/pretrained"}
+
+    match_criterion:
+      _target_: tbp.monty.experiment.match_criteria.AnyLMsMatch
+      count: 1
+    seed: 42
+    supervised_lm_ids: []
+    python_log_level: INFO
+
+    # ═══ Output ═══
+    logging:
+      output_dir: ${path.expanduser:"~/tbp/results/monty/projects"}
+      run_name: surf_agent_2obj_eval_mujoco_rl
