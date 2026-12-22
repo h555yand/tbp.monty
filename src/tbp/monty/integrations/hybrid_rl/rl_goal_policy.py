@@ -565,6 +565,7 @@ class RLGoalPolicy(MotorPolicy):
         self._last_observe_normal = None
         self._last_observe_k1 = None
         self._stuck_counter = 0
+        self._directed_observe_count = 0
 
         return self._navigation_step(state, percept)
 
@@ -639,6 +640,15 @@ class RLGoalPolicy(MotorPolicy):
                 if done:
                     return self._finish_navigation()
 
+                # ═══ Early termination: stuck detection ═══
+                if self._nav_steps >= 30:  # minimum steps before checking
+                    efficiency = self._controller._compute_movement_efficiency(window=20)
+                    # is_stuck = self._controller._is_crawl_to_edge_stuck(window=30)
+                    
+                    if efficiency < 0.1:
+                        logger.info("RLGoalPolicy: early termination — stuck ")
+                        return self._finish_navigation("stuck")
+
         else:
             action_name, _ = self._controller.step(
                 current_pose_mm, sensor_data,
@@ -698,117 +708,121 @@ class RLGoalPolicy(MotorPolicy):
         )
     
     def _should_observe(self) -> bool:
-        """Decide whether to send observation to LM on this step.
+        """Decide whether to send observation to LM.
 
-        Adaptive strategy:
-        - Filter: off-object, bad depth, stuck agent
-        - Trigger: surface normal change (new face = high information)
-        - Trigger: curvature change (different surface region)
-        - Adaptive interval: more frequent near goal
+        Strategy: quality over quantity.
+        - Budget: max observations per navigation episode
+        - High-value triggers: edge transitions, large displacement
+        - Filters: redundancy, minimum movement, surface quality
         """
-        
         if self._rl_goal_pose_mm is None:
+            return False
+
+        # ═══ Budget check ═══
+        max_observations = 10
+        if self._directed_observe_count >= max_observations:
             return False
 
         sensor_data = self._bridge._adapter.get_sensor_data()
         current_pos = self._bridge._adapter._get_pos_mj_mm()
 
-        # ═══ Filter 1: Must be on object ═══
+        # ═══ Filter: Must be on object with good depth ═══
         if not sensor_data.get("on_object", False):
-            logger.debug("OBSERVE_SKIP: not on object")
             return False
-
-        # ═══ Filter 2: Depth must be reasonable ═══
         depth = sensor_data.get("depth", -1)
         if depth < 0 or depth > 15:
-            logger.debug("OBSERVE_SKIP: bad depth=%.1f", depth)
             return False
 
-        # ═══ Filter 3: Must have moved enough ═══
-        if self._last_observe_pos is not None:
-            moved = float(np.linalg.norm(
-                current_pos[:3] - self._last_observe_pos[:3]
-            ))
-            if moved < 3.0:
-                self._stuck_counter += 1
-                if self._stuck_counter > 3:
-                    logger.debug(
-                        "OBSERVE_SKIP: stuck (moved=%.1fmm, count=%d)",
-                        moved, self._stuck_counter,
-                    )
-                return False
-            else:
-                self._stuck_counter = 0
+        # ═══ First observation: always valuable ═══
+        if self._last_observe_pos is None:
+            if self._nav_steps >= 5:
+                logger.info(
+                    "OBSERVE_TRIGGER: first observation at step %d",
+                    self._nav_steps,
+                )
+                current_normal = self._get_current_normal(sensor_data)
+                self._update_observe_state(
+                    current_pos, current_normal, sensor_data
+                )
+                return True
+            return False
+
+        # ═══ Compute displacement since last observation ═══
+        displacement = float(np.linalg.norm(
+            current_pos[:3] - self._last_observe_pos[:3]
+        ))
+
+        # Filter: must have moved enough (avoid duplicates)
+        if displacement < 5.0:
+            return False
 
         # ═══ Get current normal ═══
-        raw_normal = sensor_data.get("point_normal", None)
-        current_normal = None
-        if raw_normal is not None:
-            current_normal = np.array(raw_normal, dtype=float)
-            n_len = np.linalg.norm(current_normal)
-            if n_len > 0.1:
-                current_normal = current_normal / n_len
-            else:
-                current_normal = None
+        current_normal = self._get_current_normal(sensor_data)
 
-        # ═══ Trigger 1: Normal changed (new face) ═══
+        # ═══ Compute normal change ═══
+        normal_change = 0.0
         if current_normal is not None and self._last_observe_normal is not None:
             dot = float(np.clip(
                 np.dot(current_normal, self._last_observe_normal), -1, 1
             ))
             normal_change = 1.0 - abs(dot)
-            if normal_change > 0.3:
-                logger.info(
-                    "OBSERVE_TRIGGER: normal changed %.2f at step %d",
-                    normal_change, self._nav_steps,
-                )
-                self._update_observe_state(
-                    current_pos, current_normal, sensor_data
-                )
-                return True
 
-        # ═══ Trigger 2: Curvature changed ═══
-        current_k1 = sensor_data.get("k1", None)
-        if (
-            current_k1 is not None
-            and self._last_observe_k1 is not None
-            and current_k1 != 0
-        ):
-            k1_change = abs(current_k1 - self._last_observe_k1)
-            if k1_change > 0.5:
-                logger.info(
-                    "OBSERVE_TRIGGER: curvature changed %.2f at step %d",
-                    k1_change, self._nav_steps,
-                )
-                self._update_observe_state(
-                    current_pos, current_normal, sensor_data
-                )
-                return True
-
-        # ═══ Adaptive interval by distance to goal ═══
-        dist_to_goal = float(np.linalg.norm(
-            self._rl_goal_pose_mm[:3] - current_pos[:3]
-        ))
-
-        if dist_to_goal > 80:
-            interval = 10
-        elif dist_to_goal > 40:
-            interval = 7
-        elif dist_to_goal > 15:
-            interval = 4
-        else:
-            interval = 2
-
-        steps_since_last = self._nav_steps - self._last_observe_step
-        if steps_since_last >= interval:
+        # ═══ Trigger 1: Edge transition (high normal change) ═══
+        if normal_change > 0.5:
             logger.info(
-                "OBSERVE_TRIGGER: interval=%d, dist=%.1fmm at step %d",
-                interval, dist_to_goal, self._nav_steps,
+                "OBSERVE_TRIGGER: edge transition, normal_change=%.2f, "
+                "displacement=%.1fmm at step %d",
+                normal_change, displacement, self._nav_steps,
             )
             self._update_observe_state(
                 current_pos, current_normal, sensor_data
             )
             return True
+
+        # ═══ Trigger 2: Large displacement with some normal change ═══
+        if displacement > 15.0 and normal_change > 0.1:
+            logger.info(
+                "OBSERVE_TRIGGER: large displacement=%.1fmm, "
+                "normal_change=%.2f at step %d",
+                displacement, normal_change, self._nav_steps,
+            )
+            self._update_observe_state(
+                current_pos, current_normal, sensor_data
+            )
+            return True
+
+        # ═══ Trigger 3: Curvature transition ═══
+        current_k1 = sensor_data.get("k1", None)
+        if (
+            current_k1 is not None
+            and self._last_observe_k1 is not None
+            and displacement > 8.0
+        ):
+            k1_change = abs(current_k1 - self._last_observe_k1)
+            if k1_change > 0.3:
+                logger.info(
+                    "OBSERVE_TRIGGER: curvature change=%.2f, "
+                    "displacement=%.1fmm at step %d",
+                    k1_change, displacement, self._nav_steps,
+                )
+                self._update_observe_state(
+                    current_pos, current_normal, sensor_data
+                )
+                return True
+
+        # ═══ Trigger 4: Safety interval (very sparse) ═══
+        steps_since_last = self._nav_steps - self._last_observe_step
+        if steps_since_last >= 20 and displacement > 12.0:
+            if normal_change > 0.05 or displacement > 20.0:
+                logger.info(
+                    "OBSERVE_TRIGGER: safety interval, "
+                    "displacement=%.1fmm, steps_since=%d at step %d",
+                    displacement, steps_since_last, self._nav_steps,
+                )
+                self._update_observe_state(
+                    current_pos, current_normal, sensor_data
+                )
+                return True
 
         return False
 
@@ -821,12 +835,24 @@ class RLGoalPolicy(MotorPolicy):
         """Update tracking state after deciding to observe."""
         self._last_observe_pos = pos.copy()
         self._last_observe_step = self._nav_steps
+        self._directed_observe_count += 1
         if normal is not None:
             self._last_observe_normal = normal.copy()
         k1 = sensor_data.get("k1", None)
         if k1 is not None:
             self._last_observe_k1 = k1
 
+    def _get_current_normal(self, sensor_data: dict) -> Optional[np.ndarray]:
+        """Extract and normalize surface normal from sensor data."""
+        raw_normal = sensor_data.get("point_normal", None)
+        if raw_normal is None:
+            return None
+        normal = np.array(raw_normal, dtype=float)
+        n_len = np.linalg.norm(normal)
+        if n_len > 0.1:
+            return normal / n_len
+        return None
+    
     def _finish_navigation(self, monty_reason=None):
         success = False
         termination = "unknown"

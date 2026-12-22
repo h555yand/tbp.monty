@@ -1,6 +1,6 @@
 # RL Navigation in Monty (Hybrid RL integration)
 
-This page explains how the Hybrid RL navigation integration works with [hybrid RL library](https://github.com/h555yand/hybrid_rl/tree/monty) as an external module.  
+This page explains how the Hybrid RL navigation integration works with [hybrid RL library](https://github.com/h555yand/hybrid_rl/tree/monty) as an external module.
 It also shows how to run the YCB MuJoCo benchmark.
 
 ## Background
@@ -39,58 +39,46 @@ The Thousand Brains Project's **Monty** system recognizes objects by accumulatin
 
 ## What changes vs baseline
 
-**Baseline Monty** uses `JumpToGoal`.  
-This is teleportation. The sensor jumps to each goal pose.
+**Baseline Monty** uses `JumpToGoal` (teleportation). The sensor jumps to each goal pose.
 
-**RL integration** replaces teleportation with navigation.  
-The agent moves on the object surface to the same goal pose.
+**RL integration** replaces teleportation with navigation. The agent moves on the object surface to the same goal pose.
 
-Optionally, we enable **directed exploration**.  
-During navigation we send intermediate observations to the Learning Module.
+Optionally, we enable **directed exploration**. During navigation we send intermediate observations to the Learning Module.
 
-## Where RL is wired in
+## How RL is wired in
 
-The RL policy is enabled in the benchmark script, not in the standard Monty YAML.  
-The key line is a motor system replacement:
+The RL policy is configured via standard Monty Hydra YAML configs and a custom experiment class.
 
-```python
-experiment.model.motor_system = MotorSystem(policy_selector=rl_selector)
-```
+### Key components
 
-This happens in:
+| File | Role |
+|---|---|
+| `rl_experiment.py` (`MontyRLExperiment`) | Custom experiment class. Creates `MuJoCoEnvAdapter` after environment init and wires it to `RLGoalPolicy`. Loads SAC models. |
+| `rl_goal_policy.py` (`RLGoalPolicy`) | Runs one navigation episode to a single Monty goal. Auto-downloads RL models if needed. |
+| `rl_policy_selector.py` (`RLPolicySelector`) | Routes GSG goals to RL, keeps the default `SurfacePolicy` as fallback. |
+| `mujoco_env_adapter.py` (`MuJoCoEnvAdapter`) | Exposes geometric signals needed by `hybrid_rl` from the shared MuJoCo sim. |
+| `model_downloader.py` | Downloads base pretrained models (Q-store, SAC). Supports adapt checkpoints. |
 
-- `src/tbp/monty/integrations/hybrid_rl/benchmark_rl_vs_baseline.py`
-  - function: `setup_rl_motor_system(...)`
+### YAML configs
 
-Main components:
+| Config | Purpose |
+|---|---|
+| `conf/experiment/tutorial/surf_agent_2obj_eval_mujoco_rl.yaml` | RL eval experiment (objects, epochs, pretrained model path) |
+| `conf/monty/motor_system_config/surface_rl_goal.yaml` | Motor system with RL policy selector |
+| `conf/monty/motor_system_config/policy_selector/rl_policy_selector.yaml` | `RLPolicySelector` with inline `RLGoalPolicy` + `SurfacePolicy` configs |
 
-- `rl_goal_policy.py` (`RLGoalPolicy`)  
-  Runs one navigation episode to a single Monty goal.
-- `rl_policy_selector.py` (`RLPolicySelector`)  
-  Routes goal actions to RL, and keeps the default policy as fallback.
-- `mujoco_env_adapter.py` (`MuJoCoEnvAdapter`)  
-  Exposes the geometric signals needed by `hybrid_rl`.
+### Deferred wiring
 
-Model auto-download:
-- `model_downloader.py`  
-  Downloads base pretrained models for Q, SAC. It also supports “adapt” checkpoints.
+`RLGoalPolicy` needs a reference to the live MuJoCo environment (for the adapter), which does not exist at Hydra instantiation time. The solution:
 
-## Configuration
+1. **Hydra instantiate** — creates `RLGoalPolicy` without adapter. Controller and manager are loaded in `__init__` (models auto-downloaded if needed).
+2. **`MontyRLExperiment.setup_experiment()`** — after environment is created, calls `_wire_rl_adapter()` to connect the adapter, experiment ref, and SAC model.
 
-The benchmark is controlled by this YAML:
-
-- `src/tbp/monty/integrations/hybrid_rl/conf/benchmark_rl_vs_baseline.yaml`
-
-It contains:
-
-- env vars (`MONTY_DATA`, `QT_QPA_PLATFORM`)
-- Monty Hydra overrides (objects, eval steps, epochs, pretrained model path)
-- modes (`baseline`, `rl_de5`)
-- model download settings (release URL, adapt dir)
+---
 
 ## Setup (conda env)
 
-Create the environment (example):
+Create the environment:
 
 ```bash
 conda env create -f environment.yml --solver=libmamba
@@ -105,28 +93,21 @@ pip install --upgrade --force-reinstall --no-deps \
   "hybrid_rl @ git+https://github.com/h555yand/hybrid_rl.git@monty"
 ```
 
-## How to run the YCB MuJoCo benchmark
-
 YCB MuJoCo assets are expected at:
 
 ```
 ~/tbp/data/mujoco/objects/ycb
 ```
 
-## Choose object pairs for training (MuJoCo YCB)
+---
 
-Training uses two configs:
+## Step 1: Train Monty (pretrain object models)
 
-1) **env interface** config defines the object pair and rotations  
-2) **experiment** config runs the training and sets the run name and output paths
+Training builds Monty's graph memory for the object pair. This is **not** RL training — it is standard Monty pretraining.
 
-### Step 1. Set the training object pair (env interface)
+### Set the training object pair
 
-Edit:
-
-`src/tbp/monty/conf/env_interface/tutorial_train_2obj_predefined.yaml`
-
-Example (train on `mug` vs `bowl`):
+Edit `src/tbp/monty/conf/env_interface/tutorial_train_2obj_predefined.yaml`:
 
 ```yaml
 # @package experiment.config
@@ -134,309 +115,90 @@ Example (train on `mug` vs `bowl`):
 do_train: true
 train_env_interface_args:
   object_names:
-    - mug
-    - bowl
-
-  object_init_sampler:
-    _target_: tbp.monty.frameworks.environments.object_init_samplers.Predefined
-    rotations: ${constants.rotations_all}
-
-train_env_interface_class: ${monty.class:tbp.monty.experiment.environment.OneObjectPerEpisodeInterface}
+    - master_chef_can
+    - cracker_box
 ```
 
-Notes:
-- `object_names` is the training pair.
-- For closed objects you can use:
-  - `master_chef_can`, `cracker_box`
-- `rotations: ${constants.rotations_all}` uses the predefined “good view” rotations.
+For hollow objects use `mug` and `bowl`.
 
-### Step 2. Set a unique run name (experiment config)
+### Set a unique run name
 
-Edit:
-
-`src/tbp/monty/conf/experiment/tutorial/surf_agent_2obj_train_mujoco.yaml`
-
-Set:
+Edit `src/tbp/monty/conf/experiment/tutorial/surf_agent_2obj_train_mujoco.yaml`:
 
 ```yaml
 experiment:
   config:
     logging:
-      output_dir: ${path.expanduser:"~/tbp/results/monty/projects"}
-      run_name: surf_agent_1lm_2obj_train_mujoco_rl
+      run_name: surf_agent_1lm_2obj_train_mujoco_closed
 ```
 
-Important:
-- Use a **different `run_name` per object pair**.  
-  Example:
-  - `surf_agent_1lm_2obj_train_mujoco_closed_can_vs_box`
-  - `surf_agent_1lm_2obj_train_mujoco_hollow_mug_vs_bowl`
+Use a **different `run_name` per object pair** to avoid overwriting.
 
-This avoids manual renaming later.
-
-### Step 3. Train Monty
-
-Run:
+### Run training
 
 ```bash
 python run.py experiment=tutorial/surf_agent_2obj_train_mujoco
 ```
 
-The output will be in:
-
+Output:
 ```
-~/tbp/results/monty/projects/<run_name>/
-```
-
-The pretrained model will be in:
-
-```
-~/tbp/results/monty/projects/<run_name>/pretrained
+~/tbp/results/monty/projects/<run_name>/pretrained/
 ```
 
 ---
 
-## Using the trained model in the RL benchmark
+## Step 2: Run evaluation
 
-The RL benchmark needs the pretrained Monty model path.
-
-In:
-
-`src/tbp/monty/integrations/hybrid_rl/conf/benchmark_rl_vs_baseline.yaml`
-
-Set:
-
-```yaml
-paths:
-  pretrained: "~/tbp/results/monty/projects/<run_name>/pretrained"
-```
-
-Example:
-
-```yaml
-paths:
-  pretrained: "~/tbp/results/monty/projects/surf_agent_1lm_2obj_train_mujoco_hollow_mug_vs_bowl/pretrained"
-```
-
-Notes:
-- You do **not** need to manually rename `pretrained` folders.
-- Train each object pair with a unique `run_name`.
-- Then point the benchmark to the matching `<run_name>/pretrained`.
-
----
-
-## Typical workflow (two benchmarks)
-
-If you want two comparisons:
-
-1) Closed pair:
-- train with `object_names=[master_chef_can, cracker_box]`
-- run benchmark on the same pair
-
-2) Hollow pair:
-- train with `object_names=[mug, bowl]`
-- run benchmark on the same pair
-
-Use different `run_name` values for the two training runs.
-
-
-## Run the benchmark
-
-Run:
+### Baseline (teleportation)
 
 ```bash
-python src/tbp/monty/integrations/hybrid_rl/benchmark_rl_vs_baseline.py
+python run.py experiment=tutorial/surf_agent_2obj_eval_mujoco \
+    experiment.config.show_sensor_output=false \
+    experiment.config.n_eval_epochs=5 \
+    experiment.config.max_eval_steps=50 \
+    "experiment.config.eval_env_interface_args.object_names=[master_chef_can,cracker_box]" \
+    experiment.config.logging.run_name=baseline_closed
 ```
 
-The script reads:
+### RL navigation + directed exploration
 
-- `src/tbp/monty/integrations/hybrid_rl/conf/benchmark_rl_vs_baseline.yaml`
-
-It then runs all modes listed in that YAML and writes the results into the output folder.
-
----
-
-### Modes (baseline vs RL)
-
-Modes are defined in the YAML:
-
-```yaml
-modes:
-  baseline:
-    description: "Standard Monty with JumpToGoal (teleportation)"
-
-  rl_de5:
-    description: "RL navigation + directed exploration"
-    observe_every_n_steps: 5
+```bash
+python run.py experiment=tutorial/surf_agent_2obj_eval_mujoco_rl
 ```
-Note: 
-- `baseline` uses the standard Monty motor policy (JumpToGoal).
-- `rl_de5` injects the RL motor system and enables directed exploration.
-- currently `observe_every_n_steps > 0` enables directed exploration, but the trigger is adaptive (see `_should_observe()`).
 
----
-
-### How to set “directed exploration”
-With navigation, reaching a goal takes multiple steps. We use these steps for directed exploration by sending intermediate observations to Monty’s Learning Module.
-
-We trigger observations with simple rules:
-- large change in surface normal (new face / edge)
-- large change in curvature
-- distance-adaptive interval: sparse far from the goal and dense near the goal
-- quality filters: skip off-object or low-quality readings
-
-The Learning Module processes these observations in the same way as goal observations. This allows early recognition: if intermediate evidence is sufficient, the episode can terminate before reaching the target.
-
-#### Current trigger policy is adaptive (`rl_goal_policy.py -> _should_observe()`), not a fixed “every N” interval
-- `observe_every_n_steps: 0` disables directed exploration
-- `observe_every_n_steps: >0` enables directed exploration
----
-
-### Useful benchmark settings to change
-
-#### 1) Objects (the evaluated pair)
-Edit the Hydra override in the YAML:
-
-Example for hollow objects:
+Objects and pretrained model path are set in the experiment YAML:
 
 ```yaml
+# conf/experiment/tutorial/surf_agent_2obj_eval_mujoco_rl.yaml
 experiment:
-  overrides:
-    - "experiment.config.eval_env_interface_args.object_names=[mug, bowl]"
+  config:
+    eval_env_interface_args:
+      object_names:
+        - master_chef_can
+        - cracker_box
+    model_name_or_path: ${path.expanduser:"~/tbp/results/monty/projects/surf_agent_1lm_2obj_train_mujoco_closed/pretrained"}
+    logging:
+      run_name: surf_agent_2obj_eval_mujoco_rl
 ```
 
-#### 2) Evaluation length
-These two overrides control evaluation size:
+To evaluate **different objects**, change `object_names` and `model_name_or_path` in the YAML, or override via command line:
 
-```yaml
-experiment:
-  overrides:
-    - "experiment.config.n_eval_epochs=5"
-    - "experiment.config.max_eval_steps=50"
+```bash
+python run.py experiment=tutorial/surf_agent_2obj_eval_mujoco_rl \
+    "experiment.config.eval_env_interface_args.object_names=[mug,bowl]" \
+    "experiment.config.model_name_or_path=~/tbp/results/monty/projects/surf_agent_1lm_2obj_train_mujoco_hollow/pretrained" \
+    experiment.config.logging.run_name=rl_hollow
 ```
-
-- `n_eval_epochs` is number of epochs (per predefined rotation set).
-- `max_eval_steps` is the step budget for monty_matching_steps in Monty.
-
-
-#### 3) Which pretrained Monty model is used
-Set:
-
-```yaml
-paths:
-  pretrained: "~/tbp/results/monty/projects/<run_name>/pretrained"
-```
-
-This must match the object pair you trained on.
-
-#### 4) Force heuristic navigation (debug / stability)
-In the YAML:
-
-```yaml
-rl_config:
-  force_heuristic: false
-```
-
-By default arbitrator chooses between Q-learning, SAC and heuristics as a fallback. It uses pretrained models for Q and SAC, which were trained on trimesh objects: cube, sphere, cylinder, vase.
-
-If you set `force_heuristic: true` it does:
-- The Hybrid RL controller still runs inside Monty.
-- But the arbitrator always selects the **heuristic** action source.
-- Learned parts (Q-store, SAC) are not used for action choice.
-
-Where it can be useful:
-
-1) **No dependency on trained models**  
-   Results do not depend on Q-store or SAC quality.  
-   This is useful if model files change, or if you want a simple baseline.
-
-2) **Stable “medium” performance on any objects**  
-   Adaptive hybrid behavior is not fully active, but navigation is usually stable at a consistent level.  
-   This helps if you do not want to adapt or retrain.
-
-3) **Good enough to test “teleport → navigation”**  
-   If your main goal is to test system-level effects (more steps, fewer goals, different evidence flow), heuristic-only navigation can be sufficient.
-
-Notes:
-- You still get RL navigation logs, because the same pipeline is used.
-- If you want learned behavior, set `force_heuristic: false`.
 
 ---
 
+## Step 3: Compare results
 
-## Outputs and results
-
-### Results folder (benchmark summary)
-
-Benchmark results are saved to:
-
+```bash
+python -m tbp.monty.integrations.hybrid_rl.compare_results \
+    --baseline ~/tbp/results/monty/projects/baseline_closed \
+    --rl ~/tbp/results/monty/projects/surf_agent_2obj_eval_mujoco_rl
 ```
-~/tbp/results/monty/projects/rl_benchmark/<YYYYMMDD_HHMMSS>/
-```
-
-Files:
-
-- `comparison.csv`  
-  Combined per-episode results for all modes.
-- `<mode>/eval_stats.csv`  
-  Per-episode stats for a single mode (baseline or RL).
-
-### CSV columns (benchmark metrics)
-
-Key columns:
-
-- `mode`  
-  `baseline` or `rl_de5` (or your custom modes).
-- `primary_target_object`  
-  Target object name for the episode.
-- `primary_performance`  
-  Monty end result: `correct`, `incorrect`, `no_match`, `time_out`.
-- `monty_matching_steps`  
-  Steps used by Monty matching logic.
-- `monty_steps`  
-  Total steps in the Monty episode.
-- `goal_states_attempted`  
-  Number of hypothesis-testing goals requested by GSG.
-- `highest_evidence`  
-  Evidence score for the most likely hypothesis.
-
----
-
-### RL navigation logs (detailed)
-
-During RL runs the integration writes logs to a global folder:
-
-```
-~/tbp/results/monty/projects/monty_integration_logs/
-```
-This folder is created by `RLGoalPolicy`.  
-It is **cleared at start** of each run.
-
-What it contains (typical):
-
-- `episode_log.json`  
-  One entry per navigation episode (object name, success flag, termination type,
-  steps, start/final distance).
-- `adaptive_log_<N>.json` (optional, every `save_every_n_episodes`)  
-  Arbitrator and adaptation stats snapshot.
-- `actions.txt` / per-episode action traces (if produced by the visualizer)  
-  Step-by-step action details. It includes action type, parameters, debug info,
-  chosen source (Q/SAC/blend/heuristic), and distance to goal.
-
-Visualization is configured in `benchmark_rl_vs_baseline.yaml`:
- ```yaml
- logging:
-   visualise: text   # null | text | pictures | video
- ```
- If `visualise` is `null`, RL visual logs are disabled.
-
----
-
-### Episode termination and RL status
-
-If Monty ends the episode early (match/no_match/time_out), RL navigation is stopped.
-We count this RL navigation as success if it took <200 navigation steps (heuristic threshold).
-
 ---
 
 ## Results examples
@@ -465,36 +227,197 @@ In this benchmark, the adaptive controller mainly uses SAC/Blend on the closed p
 On the hollow pair, it uses SAC for most steps (about 90%) and falls back to heuristics for the rest (about 10%).  
 The mug/bowl case is harder for navigation, so Q confidence is lower and SAC is not proven in all episodes, which increases heuristic fallback.
 
-## Scope
 
-This case study is not a full benchmark. This is a benchmark-style integration. Its goal is to show that an adaptive surface navigation controller can be used as a plug-in motor module inside an existing recognition system, and that movement itself can be informative. It injects RL at runtime in the benchmark script.
+## Full benchmark script
 
-A cleaner integration would make RL selectable via standard Monty experiment YAML.  
-This is future work and a good community contribution.
+Before running, ensure pretrained Monty models exist for each object pair.
+Both baseline and RL use the **same** pretrained model (same object pair, same training run).
 
-## Case Study Limitations (Monty/MuJoCo)
+Prerequisites:
+```
+~/tbp/results/monty/projects/surf_agent_1lm_2obj_train_mujoco_closed/pretrained/   # for master_chef_can + cracker_box
+~/tbp/results/monty/projects/surf_agent_1lm_2obj_train_mujoco_hollow/pretrained/   # for mug + bowl
+```
 
-These limitations are specific to the Monty/MuJoCo integration and the current simulator mechanics.
+See [Step 1: Train Monty](#step-1-train-monty-pretrain-object-models) to create these.
 
-**Edge traversal.**  
-The surface snap mechanism can fail at sharp edges (for example, rims). Even a good policy cannot crawl over an edge if the simulator cannot execute the contact transition reliably.
+```bash
+#!/bin/bash
+# benchmark_rl.sh
 
-**Air navigation stability.**  
-An agent can lose the surface during wrong surface snap or after a detach action when it gets stuck. The current flyby correction is not perfect and can lead to timeout.
+set -e
 
-**Cross-simulator differences.**  
-Differences in normal estimation, collision handling, and contact/snap mechanics can affect navigation behavior across simulators. We mitigate this with geometric state features and by using MuJoCo mesh information, but transfer remains a practical challenge.
+PRETRAINED_CLOSED=~/tbp/results/monty/projects/surf_agent_1lm_2obj_train_mujoco_closed/pretrained
+PRETRAINED_HOLLOW=~/tbp/results/monty/projects/surf_agent_1lm_2obj_train_mujoco_hollow/pretrained
 
-**Complete training options**
-Now only online Q-store learining is available in Monty inegration. SAC retraining needs additional adoption.
+# ═══ Closed objects (master_chef_can vs cracker_box) ═══
 
-## Case Study Future Directions
+echo "=== Baseline: closed ==="
+python run.py experiment=tutorial/surf_agent_2obj_eval_mujoco \
+    experiment.config.show_sensor_output=false \
+    experiment.config.n_eval_epochs=5 \
+    experiment.config.max_eval_steps=50 \
+    "experiment.config.eval_env_interface_args.object_names=[master_chef_can,cracker_box]" \
+    experiment.config.model_name_or_path=$PRETRAINED_CLOSED \
+    experiment.config.logging.run_name=baseline_closed
 
-**Coverage-driven training.**  
-Replace random surface crawling in Monty’s model building with goal-directed exploration. A coverage goal generator can analyze the growing object model and direct the agent to unexplored areas.
+echo "=== RL: closed ==="
+python run.py experiment=tutorial/surf_agent_2obj_eval_mujoco_rl \
+    experiment.config.model_name_or_path=$PRETRAINED_CLOSED \
+    experiment.config.logging.run_name=rl_closed
 
-**Model-based navigation.**  
-Once the recognition system has a confident hypothesis about object identity, use the learned object model as a world model for planning actions and choosing goals.
+echo "=== Compare: closed ==="
+python -m tbp.monty.integrations.hybrid_rl.compare_results \
+    --baseline ~/tbp/results/monty/projects/baseline_closed \
+    --rl ~/tbp/results/monty/projects/rl_closed \
+    --output ~/tbp/results/monty/projects/comparisons/closed
 
-**Real robot deployment.**  
-The architecture is designed for this transition. A robot deployment would reuse the same controller and arbitration logic, but replace the environment adapter with a real sensor and kinematics interface.
+# ═══ Hollow objects (mug vs bowl) ═══
+
+echo "=== Baseline: hollow ==="
+python run.py experiment=tutorial/surf_agent_2obj_eval_mujoco \
+    experiment.config.show_sensor_output=false \
+    experiment.config.n_eval_epochs=5 \
+    experiment.config.max_eval_steps=50 \
+    "experiment.config.eval_env_interface_args.object_names=[mug,bowl]" \
+    experiment.config.model_name_or_path=$PRETRAINED_HOLLOW \
+    experiment.config.logging.run_name=baseline_hollow
+
+echo "=== RL: hollow ==="
+python run.py experiment=tutorial/surf_agent_2obj_eval_mujoco_rl \
+    "experiment.config.eval_env_interface_args.object_names=[mug,bowl]" \
+    experiment.config.model_name_or_path=$PRETRAINED_HOLLOW \
+    experiment.config.logging.run_name=rl_hollow
+
+echo "=== Compare: hollow ==="
+python -m tbp.monty.integrations.hybrid_rl.compare_results \
+    --baseline ~/tbp/results/monty/projects/baseline_hollow \
+    --rl ~/tbp/results/monty/projects/rl_hollow \
+    --output ~/tbp/results/monty/projects/comparisons/hollow
+
+echo "=== Done ==="
+echo "Results:"
+echo "  Closed: ~/tbp/results/monty/projects/comparisons/closed/"
+echo "  Hollow: ~/tbp/results/monty/projects/comparisons/hollow/"
+```
+
+---
+
+## Configuration reference
+
+### RL policy settings
+
+Set in `conf/monty/motor_system_config/policy_selector/rl_policy_selector.yaml`:
+
+| Parameter | Default | Description |
+|---|---|---|
+| `model_path` | `""` | Q-store path. Empty = auto-download. |
+| `max_nav_steps` | `500` | Max steps per navigation episode. |
+| `rl_config.observe_every_n_steps` | `5` | `0` = no directed exploration. `>0` = enabled (adaptive trigger). |
+| `rl_config.force_heuristic` | `false` | Force heuristic-only navigation (no Q/SAC). |
+| `rl_config.visualise` | `video` | `null` / `text` / `pictures` / `video` |
+| `rl_config.save_every_n_episodes` | `10` | Adapt checkpoint frequency. |
+
+### Directed exploration
+
+With navigation, reaching a goal takes multiple steps. We use these steps for directed exploration by sending intermediate observations to Monty's Learning Module.
+
+Trigger rules (adaptive, in `_should_observe()`):
+- Large change in surface normal (new face / edge)
+- Large change in curvature
+- Distance-adaptive interval: sparse far from the goal, dense near the goal
+- Quality filters: skip off-object or low-quality readings
+
+Setting `observe_every_n_steps: 0` disables directed exploration.
+Setting `observe_every_n_steps: >0` enables it (the actual trigger is adaptive, not fixed interval).
+
+### Force heuristic mode
+
+Setting `force_heuristic: true`:
+- The Hybrid RL controller still runs inside Monty.
+- The arbitrator always selects the **heuristic** action source.
+- Learned parts (Q-store, SAC) are not used for action choice.
+
+Useful for:
+- Testing system-level effects without dependency on trained RL models.
+- Stable baseline navigation on any objects.
+
+---
+
+## Where to find results
+
+### Monty results
+
+```
+~/tbp/results/monty/projects/<run_name>/
+├── eval_stats.csv          # Per-episode metrics (Monty format)
+├── 0/                      # Epoch 0 model checkpoint
+│   ├── model.pt
+│   └── exp_state_dict.pt
+└── ...
+```
+
+Key `eval_stats.csv` columns:
+- `primary_performance` — `correct`, `incorrect`, `no_match`, `time_out`
+- `monty_matching_steps` — LM-processed steps
+- `monty_steps` — total episode steps
+- `goal_states_attempted` — GSG goals requested
+- `highest_evidence` — evidence for best hypothesis
+
+### RL navigation logs
+
+```
+~/tbp/results/monty/projects/monty_integration_logs/
+├── episode_log.json        # Per-navigation-episode summary
+├── adaptive_log_<N>.json   # Arbitrator stats (every N episodes)
+└── <episode>/              # Per-episode action traces and visualizations
+    └── actions.txt
+```
+Note: This folder is **cleared at start** of each run.
+
+Visualization is configured in `benchmark_rl_vs_baseline.yaml`:
+ ```yaml
+ logging:
+   visualise: text   # null | text | pictures | video
+ ```
+ If `visualise` is `null`, RL visual logs are disabled.
+
+---
+
+### Compare results
+
+Comparison files are saved to the RL results directory:
+
+```
+~/tbp/results/monty/projects/surf_agent_2obj_eval_mujoco_rl/
+├── comparison.csv              # Combined per-episode rows (baseline + RL)
+└── comparison_summary.csv      # Summary table
+```
+
+Use `--output` to save to a different location:
+
+```bash
+python -m tbp.monty.integrations.hybrid_rl.compare_results \
+    --baseline ~/tbp/results/monty/projects/baseline_closed \
+    --rl ~/tbp/results/monty/projects/surf_agent_2obj_eval_mujoco_rl \
+    --output ~/tbp/results/monty/projects/comparisons/closed
+```
+
+
+## Limitations
+
+**Cross-simulator differences.** Differences in normal estimation, collision handling, and contact/snap mechanics can affect navigation behavior across simulators.
+
+**Edge traversal.** The surface snap mechanism can fail at sharp edges (rims). Even a good policy cannot crawl over an edge if the simulator cannot execute the contact transition reliably.
+
+**Air navigation stability.** An agent can lose the surface during wrong surface snap or after a detach action. The current flyby correction is not perfect and can lead to timeout.
+
+**Online learning scope.** Currently only online Q-store learning without normalization is available in the Monty integration. SAC retraining needs additional adoption.
+
+## Future Directions
+
+**Coverage-driven training.** Replace random surface crawling in Monty's model building with goal-directed exploration.
+
+**Model-based navigation.** Once the recognition system has a confident hypothesis, use the learned object model as a world model for planning.
+
+**Real robot deployment.** The architecture is designed for this transition — replace the environment adapter with a real sensor and kinematics interface.

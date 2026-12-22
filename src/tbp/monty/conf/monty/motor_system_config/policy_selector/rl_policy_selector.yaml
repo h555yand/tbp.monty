@@ -16,7 +16,7 @@ rl_goal_policy:
     adapt_sac_dir: ""
     sac_model_path: ""
     visualise: text
-  max_nav_steps: 500
+  max_nav_steps: 200
 
 default:
   _target_: tbp.monty.frameworks.models.motor_policies.SurfacePolicyCurvatureInformed
