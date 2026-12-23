@@ -175,6 +175,7 @@ class RLGoalPolicy(MotorPolicy):
             config=rl_config,
             runs_dir=str(Path(model_path).parent),
             mesh_path=mesh_path,
+            sac_proven_threshold=0.7,
         )
 
         # Load SAC: adapt > base

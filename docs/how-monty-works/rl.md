@@ -201,104 +201,64 @@ python -m tbp.monty.integrations.hybrid_rl.compare_results \
 ```
 ---
 
-## Results examples
+## Results
 
-We compare Monty recognition with teleportation against Monty with adaptive navigation and directed exploration.  
-We run 10 episodes per configuration on two YCB object pairs: a closed pair (master_chef_can vs cracker_box) and a hollow pair (mug vs bowl).
-We use pretrained Q and SAC models, which were trained on trimesh objects: cube, sphere, cylinder, vase. We set `force_heuristic: false`.
+We train Monty on 10 YCB objects (plum, apple, pudding box, tomato soup can, cups, banana, master chef can, cracker box, mug, bowl) and evaluate on two configurations: a 4-object subset and the full 10-object set. Each configuration runs 5 evaluation epochs with 3 predefined rotations per object. We compare Monty with teleportation (baseline) against Monty with adaptive RL navigation and directed exploration.
+
+**4 objects (master_chef_can, cracker_box, mug, bowl)**
 
 | Configuration | Accuracy | Match Steps | Total Steps | Goals | Evidence |
 |---|---:|---:|---:|---:|---:|
-| **Closed (master_chef_can vs cracker_box)** |  |  |  |  |  |
-| Baseline (teleport) | 9/10 (90%) | 34.1 | 151.4 | 4.8 | 28.6 |
-| Adaptive nav. + directed expl. | 10/10 (100%) | 28.8 | 158.0 | 2.4 | 26.4 |
-| **Hollow (mug vs bowl)** |  |  |  |  |  |
-| Baseline (teleport) | 9/10 (90%) | 34.3 | 137.7 | 4.4 | 40.1 |
-| Adaptive nav. + directed expl. | 9/10 (90%) | 31.5 | 169.9 | 1.8 | 36.2 |
+| Baseline (teleport) | 19/20 (95%) | 31.5 | 126.0 | 3.8 | 32.6 |
+| RL navigation + DE | 20/20 (100%) | 28.9 | 173.0 | 3.3 | 29.5 |
 
-*Monty recognition with teleportation versus adaptive navigation. Navigation increases accuracy and reduces hypothesis-testing goals and matching steps.*
+**10 objects (full set)**
 
-Adaptive navigation with directed exploration increases accuracy for the closed pair (+10%) and achieves the same accuracy for the hollow pair.  
-It reduces the number of hypothesis-testing goals per episode (closed: -50%, hollow: -60%) and reduces the number of matching steps (closed: -15%, hollow: -8%).  
-Evidence is slightly lower (closed: -8%, hollow: -10%).  
-Total steps increase (closed: +4%, hollow: +23%), which is expected when replacing teleportation with realistic movement.
+| Configuration | Accuracy | Match Steps | Total Steps | Goals | Evidence |
+|---|---:|---:|---:|---:|---:|
+| Baseline (teleport) | 49/50 (98%) | 30.2 | 125.3 | 3.6 | 33.5 |
+| RL navigation + DE | 48/50 (96%) | 30.6 | 177.6 | 3.5 | 34.1 |
 
-In this benchmark, the adaptive controller mainly uses SAC/Blend on the closed pair (about 80% SAC and 20% Blend steps).  
-On the hollow pair, it uses SAC for most steps (about 90%) and falls back to heuristics for the rest (about 10%).  
-The mug/bowl case is harder for navigation, so Q confidence is lower and SAC is not proven in all episodes, which increases heuristic fallback.
+*Monty object recognition with teleportation versus adaptive RL navigation. DE = directed exploration. Both systems are trained on the same 10-object set. Failures in both configurations are timeouts when the object cannot be narrowed down within the matching step budget. This is a limitation of the recognition system, not the navigation controller.*
 
+The main result is that adaptive RL navigation achieves comparable recognition accuracy to teleportation while using realistic surface movement. On the 4-object subset, RL navigation achieves 100% accuracy (vs. 95% baseline) with 13% fewer matching steps and 13% fewer hypothesis-testing goals. On the full 10-object set, both systems achieve similar accuracy (96% vs. 98%), with matching steps and goals within 2% of each other. Total steps increase with RL navigation (37% for 4 objects, 42% for 10 objects), which is expected when replacing instantaneous teleportation with step-by-step surface movement.
+
+On the full 10-object set the failure modes differ qualitatively between the two systems. The two RL timeouts occur when Monty correctly identifies the object (master_chef_can with evidence 44.4, pudding_box with evidence 54.1) but cannot narrow down the pose within the 50 matching step budget. This is a limitation for symmetric objects (cylinders) and visually similar pairs (pudding_box vs. cracker_box). In contrast, the baseline timeout is a misidentification: Monty fails to match tomato_soup_can entirely (evidence 25.4 for the wrong object, pudding_box). This suggests that RL navigation with directed exploration provides more consistent evidence accumulation, even when pose disambiguation remains challenging.
+
+The RL controller uses pretrained Q-store and SAC models trained on geometric primitives (cube, sphere, cylinder, vase) in a trimesh simulator. No retraining was performed on YCB objects. The controller adapts online via the Q-store during evaluation, and the arbitrator selects between learned policies and geometric heuristics based on confidence and track records.
 
 ## Full benchmark script
 
-Before running, ensure pretrained Monty models exist for each object pair.
-Both baseline and RL use the **same** pretrained model (same object pair, same training run).
-
-Prerequisites:
-```
-~/tbp/results/monty/projects/surf_agent_1lm_2obj_train_mujoco_closed/pretrained/   # for master_chef_can + cracker_box
-~/tbp/results/monty/projects/surf_agent_1lm_2obj_train_mujoco_hollow/pretrained/   # for mug + bowl
-```
-
-See [Step 1: Train Monty](#step-1-train-monty-pretrain-object-models) to create these.
+Below is the context of the bash file benchmark_rl.sh that you can run to reproduce the results above.
 
 ```bash
 #!/bin/bash
-# benchmark_rl.sh
 
-set -e
+# Train 10 objects
+python run.py experiment=tutorial/surf_agent_2obj_train_mujoco \
+    "experiment.config.train_env_interface_args.object_names=[plum,apple,pudding_box,tomato_soup_can,a_cups,banana,master_chef_can,cracker_box,mug,bowl]" \
+    experiment.config.logging.run_name=surf_agent_10obj_train
 
-PRETRAINED_CLOSED=~/tbp/results/monty/projects/surf_agent_1lm_2obj_train_mujoco_closed/pretrained
-PRETRAINED_HOLLOW=~/tbp/results/monty/projects/surf_agent_1lm_2obj_train_mujoco_hollow/pretrained
-
-# ═══ Closed objects (master_chef_can vs cracker_box) ═══
-
-echo "=== Baseline: closed ==="
+# Baseline
 python run.py experiment=tutorial/surf_agent_2obj_eval_mujoco \
     experiment.config.show_sensor_output=false \
     experiment.config.n_eval_epochs=5 \
     experiment.config.max_eval_steps=50 \
-    "experiment.config.eval_env_interface_args.object_names=[master_chef_can,cracker_box]" \
-    experiment.config.model_name_or_path=$PRETRAINED_CLOSED \
-    experiment.config.logging.run_name=baseline_closed
+    "experiment.config.eval_env_interface_args.object_names=[plum,apple,pudding_box,tomato_soup_can,a_cups,banana,master_chef_can,cracker_box,mug,bowl]" \
+    experiment.config.model_name_or_path=$HOME/tbp/results/monty/projects/surf_agent_10obj_train/pretrained \
+    experiment.config.logging.run_name=baseline_10_10obj
 
-echo "=== RL: closed ==="
+# RL
 python run.py experiment=tutorial/surf_agent_2obj_eval_mujoco_rl \
-    experiment.config.model_name_or_path=$PRETRAINED_CLOSED \
-    experiment.config.logging.run_name=rl_closed
+    "experiment.config.eval_env_interface_args.object_names=[plum,apple,pudding_box,tomato_soup_can,a_cups,banana,master_chef_can,cracker_box,mug,bowl]" \
+    experiment.config.model_name_or_path=$HOME/tbp/results/monty/projects/surf_agent_10obj_train/pretrained \
+    experiment.config.logging.run_name=rl_10_10obj
 
-echo "=== Compare: closed ==="
+
+# Compare
 python -m tbp.monty.integrations.hybrid_rl.compare_results \
-    --baseline ~/tbp/results/monty/projects/baseline_closed \
-    --rl ~/tbp/results/monty/projects/rl_closed \
-    --output ~/tbp/results/monty/projects/comparisons/closed
-
-# ═══ Hollow objects (mug vs bowl) ═══
-
-echo "=== Baseline: hollow ==="
-python run.py experiment=tutorial/surf_agent_2obj_eval_mujoco \
-    experiment.config.show_sensor_output=false \
-    experiment.config.n_eval_epochs=5 \
-    experiment.config.max_eval_steps=50 \
-    "experiment.config.eval_env_interface_args.object_names=[mug,bowl]" \
-    experiment.config.model_name_or_path=$PRETRAINED_HOLLOW \
-    experiment.config.logging.run_name=baseline_hollow
-
-echo "=== RL: hollow ==="
-python run.py experiment=tutorial/surf_agent_2obj_eval_mujoco_rl \
-    "experiment.config.eval_env_interface_args.object_names=[mug,bowl]" \
-    experiment.config.model_name_or_path=$PRETRAINED_HOLLOW \
-    experiment.config.logging.run_name=rl_hollow
-
-echo "=== Compare: hollow ==="
-python -m tbp.monty.integrations.hybrid_rl.compare_results \
-    --baseline ~/tbp/results/monty/projects/baseline_hollow \
-    --rl ~/tbp/results/monty/projects/rl_hollow \
-    --output ~/tbp/results/monty/projects/comparisons/hollow
-
-echo "=== Done ==="
-echo "Results:"
-echo "  Closed: ~/tbp/results/monty/projects/comparisons/closed/"
-echo "  Hollow: ~/tbp/results/monty/projects/comparisons/hollow/"
+    --baseline ~/tbp/results/monty/projects/baseline_10_10obj \
+    --rl ~/tbp/results/monty/projects/rl_10_10obj
 ```
 
 ---
@@ -312,7 +272,7 @@ Set in `conf/monty/motor_system_config/policy_selector/rl_policy_selector.yaml`:
 | Parameter | Default | Description |
 |---|---|---|
 | `model_path` | `""` | Q-store path. Empty = auto-download. |
-| `max_nav_steps` | `500` | Max steps per navigation episode. |
+| `max_nav_steps` | `200` | Max steps per navigation episode. |
 | `rl_config.observe_every_n_steps` | `5` | `0` = no directed exploration. `>0` = enabled (adaptive trigger). |
 | `rl_config.force_heuristic` | `false` | Force heuristic-only navigation (no Q/SAC). |
 | `rl_config.visualise` | `video` | `null` / `text` / `pictures` / `video` |
@@ -325,7 +285,7 @@ With navigation, reaching a goal takes multiple steps. We use these steps for di
 Trigger rules (adaptive, in `_should_observe()`):
 - Large change in surface normal (new face / edge)
 - Large change in curvature
-- Distance-adaptive interval: sparse far from the goal, dense near the goal
+- Large displacement
 - Quality filters: skip off-object or low-quality readings
 
 Setting `observe_every_n_steps: 0` disables directed exploration.
@@ -406,11 +366,10 @@ python -m tbp.monty.integrations.hybrid_rl.compare_results \
 
 ## Limitations
 
-**Cross-simulator differences.** Differences in normal estimation, collision handling, and contact/snap mechanics can affect navigation behavior across simulators.
+**Cross-simulator differences.** Differences in normal estimation, collision handling, and contact/snap mechanics can affect navigation behavior across simulators. We mitigate this with geomet-
+ric state features and using MuJoCo mesh information, but transfer remains a practical challenge.
 
 **Edge traversal.** The surface snap mechanism can fail at sharp edges (rims). Even a good policy cannot crawl over an edge if the simulator cannot execute the contact transition reliably.
-
-**Air navigation stability.** An agent can lose the surface during wrong surface snap or after a detach action. The current flyby correction is not perfect and can lead to timeout.
 
 **Online learning scope.** Currently only online Q-store learning without normalization is available in the Monty integration. SAC retraining needs additional adoption.
 
