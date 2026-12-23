@@ -15,7 +15,7 @@ rl_goal_policy:
     adapt_q_dir: ""
     adapt_sac_dir: ""
     sac_model_path: ""
-    visualise: video
+    visualise: text
   max_nav_steps: 200
 
 default:
